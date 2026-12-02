@@ -42,3 +42,9 @@ __pycache__/
 *.pyc
 .pytest_cache/
 music-composition/
+
+# Orquestração e planejamento local
+.agents/
+PLAN.md
+ROADMAP.md
+TASK.md

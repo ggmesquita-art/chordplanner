@@ -2,6 +2,10 @@
 
 Planejador de progressões de acordes guiado por escala com Roda Harmônica / Camelot, Linha do Tempo de 3 Camadas (Arranjo, Melodia e Acordes) e Módulo de Inteligência Artificial Neuro-Simbólica (`MIDI-GPT` + `music-composition` Skill).
 
+
+<img width="1512" height="982" alt="Captura de Tela 2026-11-23 às 21 04 27" src="https://github.com/user-attachments/assets/ddc83188-cd05-4dcf-97e4-591ed054ac02" />
+
+
 Design original em [`DESIGN.md`](DESIGN.md) · Roadmap e especificações em [`ROADMAP.md`](ROADMAP.md) e [`ROADMAP_FINAL.md`](ROADMAP_FINAL.md).
 
 ---
@@ -29,6 +33,9 @@ Design original em [`DESIGN.md`](DESIGN.md) · Roadmap e especificações em [`R
   - Opção **"Ajustar na área visível"** (checkbox no Dock) para redimensionar melodia e acordes sem necessidade de rolagem horizontal.
   - **Arranjo horizontal dinâmico**: novos blocos dividem proporcionalmente a largura sem crescer verticalmente e barra de ações de bloco em linha única (`.block-actions-bar`).
   - Checkbox **`Iniciar com o acorde selecionado`** com comportamento revisado para iniciar vazio por padrão.
+ 
+<img width="1512" height="982" alt="Captura de Tela 2026-11-23 às 21 04 50" src="https://github.com/user-attachments/assets/f017aca6-aa85-4fe7-ac7b-787b95d9f6e4" />
+
 
 ---
 
