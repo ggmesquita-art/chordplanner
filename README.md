@@ -1,126 +1,192 @@
-# ChordPlanner (v0.2.2)
+# ChordPlanner (v0.3.0)
 
-Planejador de progressões de acordes guiado por escala com Roda Harmônica / Camelot, Linha do Tempo de 3 Camadas (Arranjo, Melodia e Acordes) e Módulo de Inteligência Artificial Neuro-Simbólica (`MIDI-GPT` + `music-composition` Skill).
-
+Estúdio de composição e planejamento harmônico guiado por escala com **Roda Harmônica / Camelot**, **5 Pistas Multitrack Reordenáveis** (Arranjo, Melodia, Acordes/Harmonia, Bateria GM e Bassline) com **Scroll & Zoom travados**, **210 instrumentos + SoundFont2/SF3 (`spessasynth_lib`)**, **Importação/Exportação MIDI**, botão **`✨ Improve`** por pista e **IA Neuro-Simbólica** (`MIDI-GPT` + Skill `music-composition`).
 
 <img width="1512" height="982" alt="Captura de Tela 2026-11-23 às 21 04 27" src="https://github.com/user-attachments/assets/ddc83188-cd05-4dcf-97e4-591ed054ac02" />
 
-
-Design original em [`DESIGN.md`](DESIGN.md) · Roadmap e especificações em [`ROADMAP.md`](ROADMAP.md) e [`ROADMAP_FINAL.md`](ROADMAP_FINAL.md).
+Design original em [`DESIGN.md`](DESIGN.md) · Histórico de etapas em [`ROADMAP_FINAL.md`](ROADMAP_FINAL.md) · Ideias futuras em [`ROADMAP_FUTURO.md`](ROADMAP_FUTURO.md).
 
 ---
 
-## 🚀 Novidades da Versão 0.2.1 (v4 + IA Empacotada)
+## 🚀 Principais Recursos (v0.3.0)
 
-- **Camada de Melodia (Piano Roll compacto)**:
-  - Piano roll horizontal acoplado e sincronizado com a pista de acordes.
-  - Modo Estrito (dobrado nas notas da escala ativa) e Modo Colorido/Livre (cromático destacando a escala).
-  - Invariante monofônica estrita (edição por clique/arraste, preview sonoro e atalhos).
-  - Suporte à **Casa 2** da melodia (`melodyEnding`).
-  - Análise da relação nota↔acorde em tempo real (*chord-tone*, *tension*, *passing*, *nc*).
-- **Acordes Curtos e Respiro (`N.C.`)**:
-  - Grade harmônica até ¼ de tempo (semicolcheias em potências de 2).
-  - Inserção de pausas harmônicas explícitas (`N.C.` / *No Chord*), mantendo a pulsação do metrônomo e o *voice leading*.
-  - Auto-preenchimento inteligente de vãos sob a melodia com `N.C.`.
-- **Inteligência Harmônica**:
-  - Botão **✨ Auto-harmonizar** no Dock para derivar acordes automaticamente a partir da melodia nos tempos fortes.
-  - Destaque na Roda de Acordes dos candidatos com maior compatibilidade melódica.
-- **Módulo de IA Musical Neuro-Simbólico (`music_ai_module`)**:
-  - Combina o motor generativo **Metacreation/MIDI-GPT** (`midigpt` 0.4.2 com checkpoints locais `expressive_medium`, `prism_medium`, `yellow_medium` e `yellow_small`) com a base teórica da **Skill `music-composition`**.
-  - Modal **✨ IA Musical** acessível pelo cabeçalho, com Roda Camelot sincronizada (`1A..12A`, `1B..12B`), modos de geração (*Harmonizar Melodia*, *Gerar Melodia*, *Acompanhamento Completo*, *Inpainting de Compassos*) e aplicação atômica no bloco com **Desfazer/Refazer (`Ctrl+Z`)**.
-  - Servidor local FastAPI (`127.0.0.1:8765`) empacotado com o app desktop (`resources/ai-server/`), com início automático ao abrir a área de IA Musical, botão **"Iniciar servidor"**, download de pesos do Hugging Face sob demanda quando ausentes e modo offline completo via **Skill `music-composition` (sem IA)** caso Python/dependências não estejam instalados.
-- **Ajustes de Layout**:
-  - Opção **"Ajustar na área visível"** (checkbox no Dock) para redimensionar melodia e acordes sem necessidade de rolagem horizontal.
-  - **Arranjo horizontal dinâmico**: novos blocos dividem proporcionalmente a largura sem crescer verticalmente e barra de ações de bloco em linha única (`.block-actions-bar`).
-  - Checkbox **`Iniciar com o acorde selecionado`** com comportamento revisado para iniciar vazio por padrão.
- 
+- **Estúdio Multitrack de 5 Pistas com Scroll & Zoom Locked**:
+  - Ordem padrão **Arranjo → Melodia → Acordes/Harmonia → Bateria → Bassline**, reordenável para cima/baixo (`▲` / `▼`) com persistência na sessão.
+  - **Scroll horizontal e zoom (`pxPerBeat`, `Ctrl+Wheel`, `Ctrl+=`/`-`/`0` e "Ajustar na área visível") travados** entre todas as pistas e agulha de playhead sincronizada a 60fps.
+  - Mixer independente de **4 buses** (`Acordes`, `Melodia`, `Bateria`, `Bassline`) com roteamento seco (`dryMaster`) para bateria e baixo.
+- **Pista de Bateria GM & Pista de Bassline**:
+  - **Bateria (`DrumsTrack`)**: Drum Roll GM (kick, snare, clap, rimshot, hi-hats fechado/pedal/aberto com choke, toms, crash, ride e percussões), presets rápidos de groove, canal MIDI 10 e motor híbrido Tone.js 100% offline + kits `DrumMachine` / `DrumAbuse`.
+  - **Bassline (`BasslineTrack`)**: Piano Roll grave (`E1–C4`, canal MIDI 3) conectado diretamente à linha de baixo gerada pelo **MIDI-GPT** ou gerador offline, com coloração harmônica e exportação dedicada em MIDI, MusicXML e ABC (clave de Fá).
+- **210 Instrumentos + Motor SoundFont2/SF3 (`spessasynth_lib`) + Musical Artifacts**:
+  - **210 timbres integrados** (128/128 GM, +29 Mellotron, +22 kits de bateria incluindo TR-909/808/707/606/DMX/Linn, +10 Tone Synths offline) com busca instantânea sem acentos e filtro por categoria.
+  - Gerenciador **🎹 SF2**: busca e **download direto** de arquivos `.sf2` da **Musical Artifacts** + importação local de `.sf2`/`.sf3`/`.dls`, reproduzidos via AudioWorklet `spessasynth_lib` (filtros ressonantes, envelopes e LFOs completos).
+- **Importação e Exportação MIDI (`.mid`/`.midi`), Botão `✨ Improve` & Multi-Resize**:
+  - **Importar MIDI** no menu Arquivo com auto-detecção de pistas (Bateria canal 10, Bassline, Acordes polifônico, Melodia) para o bloco atual ou nova música.
+  - Botão **`✨ Improve`** em cada pista (Acordes, Melodia, Bassline e Bateria) aplicando enriquecimento harmônico/melódico/rítmico pela skill `music-composition` refinado para o tipo de instrumento ativo (com `Ctrl+Z` em 1 passo).
+  - **Seleção múltipla de notas** (`Ctrl/Cmd+Clique`, `Shift+Clique` e arraste *marquee*) + **redimensionamento em conjunto pela alça**: sem `Shift` redimensiona proporcionalmente o **bloco inteiro**; segurando `Shift` redimensiona **cada elemento selecionado**.
+- **IA Musical Neuro-Simbólica Otimizada (`music_ai_module`)**:
+  - **Geração individual isolada por checkboxes** (`Harmonia`, `Melodia`, `Bassline`, `Bateria`) + atalhos de 1 clique, enviando as demais pistas como contexto sem sobrescrevê-las.
+  - **Rigor Harmônico** (`Estrito` / `Equilibrado` / `Criativo`), `top_p`, Best-of-N (`num_candidates`), **Critic pós-geração** guiado pela skill `music-composition` com auto-reparo (`auto_repair`) e card acionável (**🔧 Refazer compassos fracos**, **✨ Nova variação**, **⚠ Ajustar à escala**).
+  - Funciona também **100% offline sem Python** pelo modo **Skill `music-composition` (sem IA)**.
+
 <img width="1512" height="982" alt="Captura de Tela 2026-11-23 às 21 04 50" src="https://github.com/user-attachments/assets/f017aca6-aa85-4fe7-ac7b-787b95d9f6e4" />
-
 
 ---
 
 ## 🛠️ Instalação e Execução
 
-### Aplicação Web
+### Instalação Automática (Recomendado para Desenvolvimento / Completo)
 
-```bash
-npm install
-npm run dev     # Servidor local em http://localhost:5173
-npm test        # Suíte de testes automatizados (Vitest, 526 testes)
-npm run lint    # Verificação de código (oxlint)
-npm run build   # Compilação para produção
+Os scripts em `scripts/` configuram automaticamente **Node.js 20+**, **dependências npm + Electron**, **ambiente Python `.venv_ai` com `music_ai_module`** e **build de produção**:
+
+- **Windows (PowerShell):**
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
+  # Opções úteis: -SkipAI  -SkipBuild  -WithDevTools  -WithSamples  -WithDist  -Model yellow_small
+  ```
+- **macOS (Apple Silicon / Intel):**
+  ```bash
+  chmod +x scripts/install-macos.sh
+  ./scripts/install-macos.sh
+  # Opções úteis: --skip-ai  --skip-build  --with-dev-tools  --with-samples  --with-dist  --model yellow_small
+  ```
+- **Linux (Ubuntu/Debian/Fedora/Arch):**
+  ```bash
+  chmod +x scripts/install-linux.sh
+  ./scripts/install-linux.sh
+  # Opções úteis: --skip-ai  --skip-build  --with-dev-tools  --with-samples  --model yellow_small
+  ```
+
+---
+
+### 1. Usuário Final — Instalador Desktop (Windows / macOS)
+
+Baixe o instalador na página de **[GitHub Releases](https://github.com/ggmesquita-art/chordplanner/releases)**:
+
+- **Windows (x64):** execute `ChordPlanner-Setup-<versão>.exe`.
+  - Como o instalador não possui certificado comercial, o Windows SmartScreen pode exibir aviso na primeira abertura: clique em **Mais informações → Executar assim mesmo**.
+- **macOS (Apple Silicon `arm64`):** abra `ChordPlanner-<versão>-arm64.dmg` e arraste para `Aplicativos`.
+  - Na primeira abertura, clique com o botão direito → **Abrir**.
+
+> **Uso imediato sem Python:** o app funciona completo logo após instalar (210 instrumentos, SoundFont2/SF3 com download da Musical Artifacts, importação/exportação MIDI, botão `✨ Improve` e geração musical offline via Skill `music-composition`).
+
+#### Ativar o Motor Neural `MIDI-GPT` no App Instalado (Opcional)
+
+O app desktop já empacota o código do servidor (`resources/ai-server/music_ai_module`) e a skill `music-composition`, mas requer **Python 3.10+** instalado na máquina com as dependências do módulo:
+
+```powershell
+# Windows (PowerShell) — recomendado instalar via python.org (evite o stub da Microsoft Store)
+python -m pip install -r music_ai_module/requirements.txt
 ```
 
-### Módulo Python de IA Musical (`music_ai_module`)
+```bash
+# macOS / Linux
+python3 -m pip install midigpt==0.4.2 music21 pydantic symusic fastapi uvicorn
+```
 
-O módulo de IA opera de forma desacoplada e pode ser executado como serviço local ou via CLI:
+Depois, abra o ChordPlanner, clique em **✨ IA Musical** e em **Iniciar servidor** (o Electron detecta automaticamente `.venv_ai`, `.venv` ou o Python do sistema). Se nenhum checkpoint do `Metacreation/MIDI-GPT` estiver no cache local (`~/.cache/huggingface/hub/`), o próprio painel oferece o botão para baixar (`expressive_medium`, `prism_medium`, `yellow_medium` ou `yellow_small`).
+
+---
+
+### 2. Desenvolvimento Web / PWA (Local)
+
+**Pré-requisitos:** Node.js **20+** e npm.
 
 ```bash
-# 1. Instalar dependências Python
-python -m pip install "midigpt==0.4.2" music21 fastapi uvicorn pydantic
+git clone https://github.com/ggmesquita-art/chordplanner.git
+cd chordplanner
+npm install
+```
 
-# 2. Iniciar o servidor HTTP local para o ChordPlanner
-python -m uvicorn music_ai_module.server:app --host 127.0.0.1 --port 8765
+Comandos principais:
 
-# 3. Testes do módulo Python
+```bash
+npm run dev     # Servidor local em http://localhost:5173 (inclui proxy para Musical Artifacts SF2)
+npm run lint    # Verificação estática (oxlint)
+npm run build   # Typecheck (tsc -b) + build de produção em dist/
+npm test        # Suíte de testes automatizados (Vitest: 64 arquivos / 649 testes)
+npm run preview # Pré-visualização do build de produção
+```
+
+---
+
+### 3. Módulo Python de IA Musical (`music_ai_module`) — Desenvolvimento
+
+Recomenda-se criar o ambiente virtual `.venv_ai` na raiz do projeto (detectado automaticamente pelo `electron/main.js`):
+
+#### Windows (PowerShell)
+```powershell
+python -m venv .venv_ai
+.\.venv_ai\Scripts\Activate.ps1
+pip install -r music_ai_module\requirements.txt
+pip install pytest httpx   # para rodar os testes automatizados
+```
+
+#### macOS / Linux
+```bash
+python3 -m venv .venv_ai
+source .venv_ai/bin/activate
+pip install -r music_ai_module/requirements.txt
+pip install pytest httpx
+```
+
+#### Executando e testando o servidor IA
+```bash
+# Iniciar servidor HTTP local (127.0.0.1:8765)
+npm run ai:server
+# ou diretamente:
+python -m music_ai_module.server
+
+# Rodar a suíte de testes Python (61 testes)
 python -m pytest music_ai_module/tests/ -v
 
-# 4. Execução direta via CLI (lê JSON do stdin e devolve JSON no stdout)
+# Execução direta via CLI (stdin JSON -> stdout JSON)
 python -m music_ai_module.cli < music_ai_module/tests/fixtures/sample_request.json
 ```
 
-*Nota:* Os pesos do modelo `Metacreation/MIDI-GPT` são resolvidos automaticamente do cache local em `~/.cache/huggingface/hub/models--Metacreation--MIDI-GPT` ou baixados sob demanda com autenticação Hugging Face (`huggingface-cli login`).
+> **Checkpoints & GPU:** os pesos de `Metacreation/MIDI-GPT` são buscados automaticamente em `~/.cache/huggingface/hub/models--Metacreation--MIDI-GPT` (ou baixados pelo endpoint `POST /models/download` / `huggingface-cli login`). Em máquinas sem GPU CUDA, recomenda-se usar `yellow_small` ou `expressive_medium` com `num_candidates = 1`. Mais detalhes em [`music_ai_module/README.md`](music_ai_module/README.md).
 
 ---
 
-### App de Desktop (macOS)
+### 4. Empacotar o App de Desktop (Electron)
 
-Versão standalone em Electron com todos os samples embutidos: funciona sem internet desde a instalação.
-
-```bash
-npm run app:samples   # baixa os samples de todos os instrumentos para desktop-samples/ (uma vez; ~130 MB)
-npm run app           # abre o app de desktop a partir do build
-npm run app:dist      # gera release/ChordPlanner-<versão>-arm64.dmg
-```
-
-- `electron/main.js` serve o build por `app://chordplanner/` e responde os pedidos de samples do disco: primeiro os embutidos, depois o cache do usuário (o que faltar é baixado uma vez e guardado).
-- Web MIDI liberado só para o próprio app; exports abrem a janela "Salvar como" do sistema; o item "Link" some no desktop (endereço `app://` não abre em outro computador).
-- O `.dmg` não é assinado: no próprio Mac abre normalmente; em outro Mac é preciso clicar com o botão direito → Abrir (ou assinar/notarizar com uma conta Apple Developer).
-- Testes manuais: `CHORDPLANNER_OFFLINE=1` simula o computador sem internet; `CHORDPLANNER_DEBUG=1` registra os pedidos de permissão. Ícone: `scripts/gen-mac-icon.py`.
-- Instalação das dependências: o binário do Electron vem do script de instalação do pacote. Se o npm bloquear scripts, rode `node node_modules/electron/install.js`.
-
----
-
-### App de Desktop (Windows)
-
-Sem Node.js instalado no sistema: `scripts/env.ps1` baixa um Node portátil para `.tools\node` (ignorado pelo git) e o põe no PATH da sessão.
+#### Windows (PowerShell)
+Se não tiver Node.js instalado globalmente, `scripts/env.ps1` baixa um Node portátil para `.tools\node`:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -NoExit -File .\scripts\env.ps1   # ou: $env:Path="$PWD\.tools\node;$env:Path"
+powershell -ExecutionPolicy Bypass -NoExit -File .\scripts\env.ps1   # opcional
 npm ci
-node node_modules/electron/install.js   # se o npm bloquear o script de instalação do Electron
+node node_modules/electron/install.js   # caso o npm bloqueie scripts de instalação do Electron
+npm run app:samples                     # opcional: embute samples offline em desktop-samples/
+npm run app                             # abre o app desktop em modo local
 npm run app:dist:win                    # gera release\ChordPlanner-Setup-<versão>.exe (NSIS, x64)
 ```
 
-- O instalador não é assinado: o Windows SmartScreen avisa na primeira execução ("Mais informações" → "Executar assim mesmo").
-- Sem `npm run app:samples` antes, os samples não vão embutidos: cada instrumento é baixado no primeiro uso e fica no cache do usuário.
+#### macOS (`arm64`)
+```bash
+npm ci
+node node_modules/electron/install.js   # se necessário
+npm run app:samples                     # opcional: baixa samples para desktop-samples/
+npm run app                             # abre o app desktop
+npm run app:dist                        # gera release/ChordPlanner-<versão>-arm64.dmg
+```
+
+- `electron/main.js` serve o build via `app://chordplanner/`, gerencia o ciclo de vida do servidor de IA em porta dinâmica (`8765..8785`), faz cache de samples em `userData/samples/` e armazena bancos SoundFont2 baixados/importados em `userData/soundfonts/`.
+- Variáveis úteis para diagnóstico: `CHORDPLANNER_OFFLINE=1` (simula ausência de rede mantendo localhost de IA ativo) e `CHORDPLANNER_DEBUG=1` (registra permissões e logs de rede).
 
 ---
 
 ## 🎼 Estrutura do Código
 
-- `src/core/` — teoria musical pura e testada (escalas, acordes, diatônicos, modificadores, voicings, análise funcional, tempo, arranjo, braço de violão, prática, melodia monofônica, auto-harmonização e roda Camelot).
-- `src/ai/` — cliente de integração TypeScript com o módulo `music_ai_module`, serialização de blocos e conversão de notas/cifras geradas por IA.
-- `music_ai_module/` — módulo Python neuro-simbólico:
-  - `symbolic_engine/`: Skill Loader (`music-composition`), LLM & Planejador Teórico Determinístico, Primer Builder e Validador Harmônico.
-  - `generative_engine/`: Wrapper oficial do `midigpt`, mapeador de controles expressivos e gerenciador de modelos.
-  - `io_bridge/`: Conversores de formato e extrator harmônico de cifras.
-- `src/audio/` — motor de áudio. `engine.ts` é uma fachada leve; Tone.js e smplr (`player.ts`, `loaders.ts`) só são carregados sob demanda. Samples via smplr: SplendidGrandPiano, E-Pianos, VCSL, Smolken e MusyngKite (FluidR3 como plano B).
-- `src/state/` — store Zustand com desfazer/refazer atômico (`commit`), seleção e persistência em `localStorage`.
-- `src/export/` — MIDI (`.mid`, com trilha de melodia, acordes e nomes em lyrics), MusicXML (3 partes), ABC, ChordPro, cifra em texto, arquivo JSON e link de compartilhamento (`#s=…`).
-- `src/ui/` — componentes React (Roda Harmônica, Arranjo, Melodia, Progressão, Modificadores, Painel IA, Seletores).
+- `src/core/` — teoria musical pura e testada (escalas, acordes, diatônicos, modificadores, voicings, análise funcional, tempo, arranjo, braço de violão, prática, melodia, `drums.ts`, `bassline.ts`, `multiResize.ts`, auto-harmonização, notação e roda Camelot).
+- `src/ai/` — cliente HTTP tipado (`client.ts`), gerador determinístico offline (`skillFallback.ts`) e motor de refinamento por instrumento (`trackImprove.ts`).
+- `music_ai_module/` — módulo Python neuro-simbólico (`symbolic_engine/`, `generative_engine/`, `io_bridge/`, `orchestrator.py`, `server.py`, `cli.py`).
+- `src/audio/` — motor de áudio 4-bus (`engine.ts`, `player.ts`, `loaders.ts`, `instruments.ts` com 210 timbres, `drumSynth.ts` GM offline, `sf2Synth.ts` / `sf2Store.ts` / `sf2Catalog.ts` com `spessasynth_lib` AudioWorklet).
+- `src/state/` — store Zustand com Undo/Redo atômico (`commit`), `trackOrder`, `timelineZoom`, mixer 4-bus e persistência em `localStorage`.
+- `src/export/` — importação (`midiImport.ts`) e exportação MIDI multitrack (`.mid`), MusicXML, ABC, ChordPro, texto, JSON (`v3` com migração automática) e link compartilhável (`#s=…`).
+- `src/ui/` — componentes React (`Dock`, `Arrangement`, `MelodyTrack`, `Progression`, `DrumsTrack`, `BasslineTrack`, `ChordWheel`, `ModifierPanel`, `AIPanel`, `SoundFontManager`, `InstrumentPicker`, `FileMenu` / `MidiImportModal`).
 - `src/sw/` e `src/pwa.ts` — service worker gerado no build (`vite.config.ts`) para uso offline como PWA.
 
 ---
 
-Roadmap de IA e arquitetura: [`ROADMAP.md`](ROADMAP.md) · Roadmap das etapas: [`ROADMAP_FINAL.md`](ROADMAP_FINAL.md) · Expansões futuras: [`ROADMAP_FUTURO.md`](ROADMAP_FUTURO.md).
+Veja também: [`DESIGN.md`](DESIGN.md) · [`ROADMAP_FINAL.md`](ROADMAP_FINAL.md) · [`ROADMAP_FUTURO.md`](ROADMAP_FUTURO.md) · [`music_ai_module/README.md`](music_ai_module/README.md).

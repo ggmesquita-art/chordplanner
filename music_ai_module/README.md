@@ -1,12 +1,12 @@
 # ChordPlanner Music AI Module (`music_ai_module`)
 
-Neuro-symbolic music generation, accompaniment, and inpainting engine for ChordPlanner, combining **music theory reasoning** (grounded in the `music-composition` skill) with deep generative autoregressive modeling via **[MIDI-GPT](https://huggingface.co/Metacreation/MIDI-GPT)**.
+Neuro-symbolic music generation, accompaniment, and inpainting engine for ChordPlanner, combining **music theory reasoning** (grounded in the `music-composition` skill) with deep generative autoregressive modeling via **[Metacreation/MIDI-GPT](https://huggingface.co/Metacreation/MIDI-GPT)** (`midigpt==0.4.2`).
 
 ---
 
 ## 1. Architecture Overview
 
-The module operates as a closed-loop neuro-symbolic pipeline:
+The module operates as a closed-loop neuro-symbolic pipeline with post-generation critique and automatic repair:
 
 ```text
                         +--------------------------+
@@ -17,8 +17,8 @@ The module operates as a closed-loop neuro-symbolic pipeline:
               |                                             |
               v                                             v
      [AppExporter]                                   [LLMPlanner]
-Converts input tracks to Score               Reads `music-composition` skill
-                                            Generates `TheoreticalPlan` & Primer Code
+ Converts input tracks to Score               Reads `music-composition` skill
+ (chords, melody, bass, drums)               Generates `TheoreticalPlan` & Primer Code
               |                                             |
               +----------------------+----------------------+
                                      |
@@ -29,18 +29,25 @@ Converts input tracks to Score               Reads `music-composition` skill
                                      |
                                      v
                              [ControlsMapper]
-                   Maps density, polyphony, genre, and
-                     voice-leading pitch masks
+                  Maps density (global/per-track), polyphony,
+                 duration by role, silence/range/pitch_class_set,
+                harmonic strictness (strict / balanced / creative),
+                       top_p, top_k, and remix controls
                                      |
                                      v
                             [MidiGPTWrapper]
                Inference with MIDI-GPT (local checkpoint)
-               Modes: Accompaniment or Bar Inpainting
+               Modes: Isolated/Multi-Track Accompaniment,
+                   Best-of-N (`run_variations`), Inpaint
                                      |
                                      v
                            [SymbolicValidator]
-             Audits scale adherence, voice-leading smoothness,
-                     and detects out-of-scale bars
+             Audits per (role, bar): chord-aware scale adherence,
+             silent bars, anti-monotony, bass register/alignment,
+                 drums pulse/polyphony (<= 4), voice-leading
+                                     |
+                     (if auto_repair & target failed:
+                      max 1 surgical inpaint or retry)
                                      |
                                      v
                                [AppImporter]
@@ -55,128 +62,105 @@ Converts input tracks to Score               Reads `music-composition` skill
 
 ### Core Components
 
-- **`schemas.py`**: Strict Pydantic v2 domain schemas (`GenerationRequest`, `TheoreticalPlan`, `ValidationReport`, `GeneratedTrack`, `GenerationResult`, `CamelotKey`, `TrackRole`, `NoteEvent`, `ChordSymbolEvent`).
-- **`config.py`**: Global settings managing environment configuration, skill path resolution, and checkpoint discovery (`expressive_medium`, `prism_medium`, `yellow_medium`, `yellow_small`).
+- **`schemas.py`**: Strict Pydantic v2 domain schemas (`GenerationRequest` with `harmonic_strictness`, `top_p`, `top_k`, `num_candidates`, `auto_repair`, `remix_strength`, `per_track_density`; `TheoreticalPlan`; `ValidationReport` with `overall_score`, `failed_bars`, `failed_roles`, `metrics_by_role`, `suggestions`, `repair_applied`, `repair_summary`; `GeneratedTrack`; `GenerationResult`; `CamelotKey`; `TrackRole`).
+- **`config.py`**: Global settings managing environment configuration, `music-composition` skill path resolution, and local Hugging Face checkpoint discovery (`expressive_medium`, `prism_medium`, `yellow_medium`, `yellow_small`).
 - **`symbolic_engine/`**:
-  - `skill_loader.py`: Caches and reads markdown musical references (genres, progressions, melodies, voice leading rules).
-  - `llm_planner.py`: Synthesizes theoretical plans, Camelot key harmonizations, voice-leading strategies (`drop2`, `shell`, `close`), and executable primer code.
+  - `skill_loader.py`: Caches and reads markdown musical references (genres, progressions, melodies, groove, and voice-leading rules).
+  - `llm_planner.py`: Synthesizes theoretical plans, Camelot key harmonizations, voice-leading strategies (`drop2`, `shell`, `close`), and executable primer code (fully deterministic offline, with optional OpenAI-compatible LLM integration).
   - `primer_builder.py`: Subprocess runner for generated Python primer code with deterministic fallback.
-  - `validator.py`: Music theory validation auditing note distributions against scale pitch classes and chord transitions.
+  - `validator.py`: Multi-dimensional post-generation critic auditing each `(role, bar)` against `TheoreticalPlan`, scale/chord tones, silent bars, monotony, bass alignment, drum groove/4-limb polyphony, and voice-leading.
 - **`generative_engine/`**:
-  - `model_manager.py`: Thread-safe singleton managing cached `midigpt.InferenceEngine` instances on CUDA/MPS/CPU.
-  - `controls_mapper.py`: Converts high-level user parameters to MIDI-GPT token attributes and pitch constraints.
-  - `midi_gpt_wrapper.py`: Coordinates sampling sessions for accompaniment and bar inpainting.
+  - `model_manager.py`: Thread-safe singleton managing cached `midigpt.InferenceEngine` instances on CUDA/MPS/CPU and on-demand Hugging Face downloads.
+  - `controls_mapper.py`: Converts high-level parameters into checkpoint-supported MIDI-GPT attributes (`silence_proportion`, `pitch_range`, `pitch_class_set`, `nomml`, `bar_note_density`), harmonic `pitch_mask` (`shape: normal`), `remix`, and `InferenceConfig`.
+  - `midi_gpt_wrapper.py`: Coordinates sampling sessions for isolated/multi-track accompaniment (preserving non-target input tracks), Best-of-N (`accompany_candidates`), and bar inpainting.
 - **`io_bridge/`**:
-  - `app_exporter.py`: Converts frontend `GenerationRequest` tracks to aligned `midigpt.Score`.
+  - `app_exporter.py`: Converts frontend `GenerationRequest` tracks (including `bass` and `drums` with `track_type="drum"`) to aligned `midigpt.Score`.
   - `app_importer.py`: Converts generated `midigpt.Score` to frontend `GeneratedTrack`s with chord recognition.
-- **`orchestrator.py` (`MusicAIOrchestrator`)**: End-to-end coordinator assembling plans, primer MIDI, neural generation, validation, and chord alignment.
-- **`cli.py`**: Command-line interface reading JSON from `stdin` and outputting clean JSON to `stdout`.
+- **`orchestrator.py` (`MusicAIOrchestrator`)**: End-to-end coordinator assembling plans, primer MIDI, Best-of-N selection, critic validation, optional surgical auto-repair, and chord alignment.
+- **`cli.py`**: Command-line interface reading JSON from `stdin` (or `--input`) and outputting clean JSON to `stdout`.
 - **`server.py`**: FastAPI server exposing CORS-enabled REST endpoints for ChordPlanner desktop and web clients.
 
 ---
 
 ## 2. Requirements & Installation
 
-Dependencies:
-- Python 3.10+
-- `midigpt == 0.4.2`
-- `music21 >= 9.0.0`
-- `pydantic >= 2.0.0`
-- `symusic >= 0.4.0`
-- `fastapi >= 0.100.0`
-- `uvicorn >= 0.20.0`
+### System Prerequisites
+- **Python 3.10+** (Windows: install from [python.org](https://www.python.org/downloads/) with *"Add python.exe to PATH"* checked; avoid the Microsoft Store stub).
+- Optional: **NVIDIA GPU + PyTorch with CUDA** for fast inference (`expressive_medium` / `prism_medium`). On CPU-only machines, `yellow_small` is the fastest checkpoint.
 
-Install dependencies:
-```bash
-pip install -r music_ai_module/requirements.txt
+### Python Dependencies (`requirements.txt`)
+- `midigpt==0.4.2`
+- `music21>=9.0.0`
+- `pydantic>=2.0.0`
+- `symusic>=0.4.0`
+- `fastapi>=0.100.0`
+- `uvicorn>=0.20.0`
+
+### Recommended Setup (Isolated Virtual Environment `.venv_ai`)
+
+ChordPlanner's Electron app automatically detects `.venv_ai` or `.venv` in the project root (or inside `resources/ai-server/`).
+
+#### Windows (PowerShell)
+```powershell
+python -m venv .venv_ai
+.\.venv_ai\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r music_ai_module\requirements.txt
+# Optional (for running automated tests):
+pip install pytest httpx
 ```
+
+#### macOS / Linux
+```bash
+python3 -m venv .venv_ai
+source .venv_ai/bin/activate
+python -m pip install --upgrade pip
+pip install -r music_ai_module/requirements.txt
+# Optional (for running automated tests):
+pip install pytest httpx
+```
+
+### Model Checkpoints (`Metacreation/MIDI-GPT`)
+
+Checkpoints are loaded automatically from the local Hugging Face cache (`~/.cache/huggingface/hub/models--Metacreation--MIDI-GPT`). To download them:
+1. **From ChordPlanner UI:** open **✨ IA Musical**, start the server, and click the download button for the desired checkpoint (`expressive_medium`, `prism_medium`, `yellow_medium`, or `yellow_small`).
+2. **Or via CLI / Environment:**
+   ```bash
+   # Optional if Hugging Face requires authentication
+   huggingface-cli login
+   # or set HF_TOKEN in your environment
+   ```
+
+### Optional Environment Variables
+| Variable | Purpose |
+|---|---|
+| `CHORDPLANNER_SKILL_PATH` | Override path to the `music-composition` skill folder |
+| `HF_TOKEN` | Hugging Face token for downloading model checkpoints |
+| `OPENAI_API_KEY` | Optional LLM planner enhancement (module works 100% offline without it) |
 
 ---
 
 ## 3. CLI Usage
 
-The CLI interface takes JSON from `stdin` (or via `--input <file>`), logs progress to `stderr`, and emits strictly valid `GenerationResult` JSON on `stdout`.
+The CLI takes `GenerationRequest` JSON from `stdin` (or `--input <file>`), logs progress to `stderr`, and emits strictly valid `GenerationResult` JSON on `stdout`.
 
-### Running from stdin:
 ```bash
+# From stdin
 python -m music_ai_module.cli < music_ai_module/tests/fixtures/sample_request.json
-```
 
-### Running with `--input`:
-```bash
+# From file
 python -m music_ai_module.cli --input music_ai_module/tests/fixtures/sample_request.json
-```
-
-Example output:
-```json
-{
-  "success": true,
-  "message": "Generation completed successfully",
-  "bpm": 120,
-  "time_signature": [4, 4],
-  "camelot_key": "8A",
-  "tracks": [
-    {
-      "role": "chords",
-      "program": 0,
-      "name": "Chords (AI)",
-      "notes": [...],
-      "chord_symbols": [
-        {
-          "symbol": "Am",
-          "root_pc": 9,
-          "quality": null,
-          "start_tick": 0,
-          "end_tick": 1920
-        }
-      ]
-    },
-    {
-      "role": "bass",
-      "program": 33,
-      "name": "Bass (AI)",
-      "notes": [...],
-      "chord_symbols": []
-    }
-  ],
-  "theoretical_plan": {
-    "camelot_key": "8A",
-    "tonic_pc": 9,
-    "tonic_name": "A",
-    "scale_id": "minor",
-    "scale_pitches": [9, 11, 0, 2, 4, 5, 7],
-    "genre": "pop",
-    "total_bars": 4,
-    "chord_progression_per_bar": ["Am", "Am", "Am", "Am"],
-    "voice_leading_style": "close",
-    "groove_style": "straight",
-    "target_roles_order": ["chords", "bass"],
-    "primer_python_code": "..."
-  },
-  "validation_report": {
-    "is_valid": true,
-    "scale_adherence": 1.0,
-    "voice_leading_score": 1.0,
-    "out_of_scale_bars": [],
-    "warnings": []
-  },
-  "primer_midi_b64": "TVRoZAAAA6...",
-  "generation_time_sec": 4.82,
-  "vram_used_mb": 0.0,
-  "model_used": "expressive_medium"
-}
 ```
 
 ---
 
 ## 4. FastAPI REST Server
 
-Start the server:
+Start the server (default `http://127.0.0.1:8765`):
+
 ```bash
 python -m music_ai_module.server
-```
-Or via `uvicorn`:
-```bash
+# or via uvicorn:
 uvicorn music_ai_module.server:app --host 127.0.0.1 --port 8765
 ```
 
@@ -184,21 +168,24 @@ uvicorn music_ai_module.server:app --host 127.0.0.1 --port 8765
 
 | Method | Endpoint | Description | Payload / Response |
 |---|---|---|---|
-| `GET` | `/health` | Check loaded model, device, and skill status | `{"status": "ok", "model_loaded": bool, "default_model": str, "available_models": list, "skill_loaded": bool, "device": str}` |
-| `POST` | `/plan` | Generate theoretical plan without neural inference | Input: `GenerationRequest` JSON<br>Output: `TheoreticalPlan` JSON |
-| `POST` | `/generate` | Full accompaniment and track generation | Input: `GenerationRequest` JSON<br>Output: `GenerationResult` JSON |
-| `POST` | `/inpaint` | Inpaint/regenerate specific bars in selected tracks | Input: `GenerationRequest` (with optional `inpaint_range`)<br>Output: `GenerationResult` JSON |
+| `GET` | `/health` | Check loaded model, device, installed models, and skill status | `{"status": "ok", "model_loaded": bool, "default_model": str, "available_models": list, "installed_models": list, "skill_loaded": bool, "device": str}` |
+| `POST` | `/models/download` | Download a `Metacreation/MIDI-GPT` checkpoint into the local HF cache | Input: `{"model_name": "expressive_medium" \| "prism_medium" \| "yellow_medium" \| "yellow_small"}`<br>Output: `ModelDownloadResponse` JSON |
+| `POST` | `/plan` | Generate `TheoreticalPlan` without neural inference | Input: `GenerationRequest` JSON<br>Output: `TheoreticalPlan` JSON |
+| `POST` | `/generate` | Full or isolated track generation (`chords`, `melody`, `bass`, `drums`, `pad`) with critic + optional auto-repair | Input: `GenerationRequest` JSON<br>Output: `GenerationResult` JSON |
+| `POST` | `/inpaint` | Regenerate specific bars in selected tracks | Input: `GenerationRequest` (with `inpaint_range`)<br>Output: `GenerationResult` JSON |
 
 ---
 
 ## 5. Automated Tests
 
-Run the full test suite with:
+Run the full Python test suite (61 tests):
+
 ```bash
-pytest music_ai_module/tests/ -v
+python -m pytest music_ai_module/tests/ -v
 ```
 
-Run only the pipeline tests:
+Run only the pipeline integration tests:
+
 ```bash
-pytest music_ai_module/tests/test_pipeline.py -v
+python -m pytest music_ai_module/tests/test_pipeline.py -v
 ```
