@@ -2,10 +2,14 @@
 
 import {
   AI_PPQ,
+  basslineToNoteEvents,
   beatsToTicks,
   chordsToSymbolList,
+  drumsToNoteEvents,
   fromCamelotCode,
+  noteEventsToBassline,
   noteEventsToChords,
+  noteEventsToDrums,
   noteEventsToMelody,
   melodyToNoteEvents,
   ticksToBeats,
@@ -13,8 +17,15 @@ import {
   type AINoteEvent,
   type CamelotCode,
 } from "../core/camelot";
+import {
+  BASS_MIN_DURATION,
+  newBassNoteId,
+  normalizeBassMonophonic,
+  type BassNote,
+} from "../core/bassline";
 import { isRest, makeChord, makeRest, type Chord, type QualityId } from "../core/chords";
 import type { ScaleContext } from "../core/diatonic";
+import { normalizeDrums, type DrumNote } from "../core/drums";
 import type { MelodyNote } from "../core/melody";
 import { chordIntervals, toggleModifier, type AltValue, type Modifier } from "../core/modifiers";
 import { mod12, type PitchClass } from "../core/pitch";
@@ -70,7 +81,11 @@ export type AIGenre = (typeof AI_GENRES)[number];
 
 export type TrackRole = "melody" | "chords" | "bass" | "drums" | "pad";
 
-export type GenerationMode = "harmonize" | "melody" | "full" | "inpaint";
+export type HarmonicStrictness = "strict" | "balanced" | "creative";
+
+export type AIGenMode = "harmonize" | "melody" | "full" | "inpaint" | "drums" | "bass" | "custom";
+
+export type GenerationMode = AIGenMode;
 
 export type ChordSymbolEvent = {
   symbol: string;
@@ -115,6 +130,13 @@ export type GenerationRequest = {
   temperature: number;
   seed: number | null;
   model_name: AIGenModelName;
+  harmonic_strictness?: HarmonicStrictness;
+  top_p?: number;
+  top_k?: number;
+  num_candidates?: number;
+  auto_repair?: boolean;
+  remix_strength?: number | null;
+  per_track_density?: Partial<Record<TrackRole, number>>;
 };
 
 export type TheoreticalPlan = {
@@ -139,6 +161,14 @@ export type ValidationReport = {
   voice_leading_score: number;
   out_of_scale_bars: number[];
   warnings: string[];
+  overall_score?: number;
+  failed_bars?: number[];
+  failed_roles?: TrackRole[];
+  suggestions?: string[];
+  repair_applied?: boolean;
+  repair_summary?: string | null;
+  candidates_evaluated?: number;
+  metrics_by_role?: Record<string, number>;
 };
 
 export type GeneratedTrack = {
@@ -246,7 +276,7 @@ export function getDesktopAIBridge(): DesktopAIBridge | null {
 }
 
 export type AIGenerationOptions = {
-  mode: GenerationMode;
+  mode: AIGenMode;
   modelName: AIGenModelName;
   genre: string;
   stylePrompt: string;
@@ -258,6 +288,16 @@ export type AIGenerationOptions = {
   useVelocity: boolean;
   useMicrotiming: boolean;
   seed?: number | null;
+  targetRoles?: TrackRole[];
+  includeDrums?: boolean;
+  includeBass?: boolean;
+  harmonicStrictness?: HarmonicStrictness;
+  topP?: number;
+  topK?: number;
+  numCandidates?: number;
+  autoRepair?: boolean;
+  remixStrength?: number | null;
+  perTrackDensity?: Partial<Record<TrackRole, number>>;
   /** Intervalo 0-indexed (`startBar` inclusivo, `endBar` exclusivo). */
   inpaintRange?: {
     startBar: number;
@@ -269,7 +309,10 @@ export type AIGenerationOptions = {
 export type AIBlockPatch = {
   chords?: Chord[];
   melody?: MelodyNote[];
+  bassline?: BassNote[];
+  drums?: DrumNote[];
   bassInstrument?: InstrumentId;
+  drumsInstrument?: InstrumentId;
   tonic?: PitchClass;
   scaleId?: string;
 };
@@ -551,6 +594,8 @@ export function buildGenerationRequest(params: {
   const inputTracks: TrackInput[] = [];
   const hasMelody = (block.melody?.length ?? 0) > 0;
   const hasChords = block.chords.some((c) => !isRest(c));
+  const hasBass = (block.bassline?.length ?? 0) > 0;
+  const hasDrums = (block.drums?.length ?? 0) > 0;
 
   const appendMelodyInput = () => {
     if (!hasMelody) return;
@@ -572,45 +617,117 @@ export function buildGenerationRequest(params: {
     });
   };
 
+  const appendBassInput = () => {
+    if (!hasBass || !block.bassline) return;
+    inputTracks.push({
+      role: "bass",
+      program: 33,
+      notes: basslineToNoteEvents(block.bassline, AI_PPQ, meter),
+      chord_symbols: [],
+    });
+  };
+
+  const appendDrumsInput = () => {
+    if (!hasDrums || !block.drums) return;
+    inputTracks.push({
+      role: "drums",
+      program: 128,
+      notes: drumsToNoteEvents(block.drums, AI_PPQ, meter),
+      chord_symbols: [],
+    });
+  };
+
+  const explicitRoles = options.targetRoles?.length
+    ? Array.from(new Set(options.targetRoles))
+    : null;
   let targetTracks: TrackRole[];
   let generateMelody: boolean;
   let inpaintRange: InpaintRange | null = null;
 
-  switch (options.mode) {
-    case "harmonize": {
-      appendMelodyInput();
-      targetTracks = ["chords", "bass"];
-      generateMelody = false;
-      break;
-    }
-    case "melody": {
-      appendChordsInput();
-      targetTracks = ["melody"];
-      generateMelody = true;
-      break;
-    }
-    case "inpaint": {
-      appendChordsInput();
-      appendMelodyInput();
-      const rawRoles = options.inpaintRange?.roles.length
-        ? options.inpaintRange.roles
-        : (["chords", "melody"] as TrackRole[]);
-      const startBar = clampInt(options.inpaintRange?.startBar ?? 0, 0, Math.max(0, totalBars - 1));
-      const endBar = clampInt(options.inpaintRange?.endBar ?? totalBars, startBar + 1, totalBars);
-      targetTracks = [...rawRoles];
-      generateMelody = rawRoles.includes("melody");
-      inpaintRange = {
-        start_bar: startBar,
-        end_bar: endBar,
-        roles: [...rawRoles],
-      };
-      break;
-    }
-    case "full":
-    default: {
-      targetTracks = ["chords", "bass", "melody"];
-      generateMelody = true;
-      break;
+  if (options.mode === "inpaint") {
+    appendChordsInput();
+    appendMelodyInput();
+    appendBassInput();
+    appendDrumsInput();
+    const rawRoles = options.inpaintRange?.roles.length
+      ? Array.from(new Set(options.inpaintRange.roles))
+      : explicitRoles ?? (["chords", "melody"] as TrackRole[]);
+    const startBar = clampInt(options.inpaintRange?.startBar ?? 0, 0, Math.max(0, totalBars - 1));
+    const endBar = clampInt(options.inpaintRange?.endBar ?? totalBars, startBar + 1, totalBars);
+    targetTracks = [...rawRoles];
+    generateMelody = rawRoles.includes("melody");
+    inpaintRange = {
+      start_bar: startBar,
+      end_bar: endBar,
+      roles: [...rawRoles],
+    };
+  } else if (explicitRoles) {
+    targetTracks = [...explicitRoles];
+    if (!targetTracks.includes("chords")) appendChordsInput();
+    if (!targetTracks.includes("melody")) appendMelodyInput();
+    if (!targetTracks.includes("bass")) appendBassInput();
+    if (!targetTracks.includes("drums")) appendDrumsInput();
+    generateMelody = targetTracks.includes("melody");
+  } else {
+    switch (options.mode) {
+      case "harmonize": {
+        targetTracks = [
+          "chords",
+          ...(options.includeBass === false ? [] : (["bass"] as TrackRole[])),
+          ...(options.includeDrums ? (["drums"] as TrackRole[]) : []),
+        ];
+        appendMelodyInput();
+        if (!targetTracks.includes("drums")) appendDrumsInput();
+        generateMelody = false;
+        break;
+      }
+      case "melody": {
+        targetTracks = [
+          "melody",
+          ...(options.includeBass ? (["bass"] as TrackRole[]) : []),
+          ...(options.includeDrums ? (["drums"] as TrackRole[]) : []),
+        ];
+        appendChordsInput();
+        if (!targetTracks.includes("bass")) appendBassInput();
+        if (!targetTracks.includes("drums")) appendDrumsInput();
+        generateMelody = true;
+        break;
+      }
+      case "drums": {
+        targetTracks = ["drums"];
+        appendChordsInput();
+        appendBassInput();
+        appendMelodyInput();
+        generateMelody = false;
+        break;
+      }
+      case "bass": {
+        targetTracks = [
+          "bass",
+          ...(options.includeDrums ? (["drums"] as TrackRole[]) : []),
+        ];
+        appendChordsInput();
+        appendMelodyInput();
+        if (!targetTracks.includes("drums")) appendDrumsInput();
+        generateMelody = false;
+        break;
+      }
+      case "custom":
+      case "full":
+      default: {
+        targetTracks = [
+          "chords",
+          ...(options.includeBass === false ? [] : (["bass"] as TrackRole[])),
+          ...(options.includeDrums ? (["drums"] as TrackRole[]) : []),
+          "melody",
+        ];
+        if (!targetTracks.includes("chords")) appendChordsInput();
+        if (!targetTracks.includes("melody")) appendMelodyInput();
+        if (!targetTracks.includes("bass")) appendBassInput();
+        if (!targetTracks.includes("drums")) appendDrumsInput();
+        generateMelody = targetTracks.includes("melody");
+        break;
+      }
     }
   }
 
@@ -618,6 +735,27 @@ export function buildGenerationRequest(params: {
   const p = clampInt(options.polyphony, 1, 10);
   const dur = clampFloat(options.noteDuration, 0.1, 1.0);
   const temp = clampFloat(options.temperature, 0.1, 2.0);
+
+  const densityMap: Record<string, number> = {
+    chords: d,
+    bass: Math.max(1, Math.min(10, Math.round(d * 0.8))),
+    drums: d,
+    pad: Math.max(1, Math.min(10, Math.round(d * 0.6))),
+    melody: d,
+  };
+  const perTrackDensity: Partial<Record<TrackRole, number>> = {};
+  if (options.perTrackDensity) {
+    for (const [role, val] of Object.entries(options.perTrackDensity) as [
+      TrackRole,
+      number | undefined,
+    ][]) {
+      if (typeof val === "number" && Number.isFinite(val)) {
+        const clamped = clampInt(val, 1, 10);
+        perTrackDensity[role] = clamped;
+        densityMap[role] = clamped;
+      }
+    }
+  }
 
   return {
     bpm,
@@ -633,13 +771,7 @@ export function buildGenerationRequest(params: {
     target_tracks: targetTracks,
     generate_melody: generateMelody,
     inpaint_range: inpaintRange,
-    density: {
-      chords: d,
-      bass: Math.max(1, Math.min(10, Math.round(d * 0.8))),
-      drums: d,
-      pad: Math.max(1, Math.min(10, Math.round(d * 0.6))),
-      melody: d,
-    },
+    density: densityMap,
     polyphony: {
       chords: p,
       bass: 1,
@@ -659,14 +791,137 @@ export function buildGenerationRequest(params: {
     temperature: temp,
     seed: options.seed ?? null,
     model_name: options.modelName,
+    harmonic_strictness: options.harmonicStrictness ?? "balanced",
+    top_p: clampFloat(options.topP ?? 0.92, 0.1, 1.0),
+    top_k: clampInt(options.topK ?? 0, 0, 200),
+    num_candidates: clampInt(options.numCandidates ?? 1, 1, 4),
+    auto_repair: options.autoRepair ?? true,
+    remix_strength:
+      options.remixStrength !== undefined && options.remixStrength !== null
+        ? clampFloat(options.remixStrength, 0.0, 1.0)
+        : null,
+    ...(Object.keys(perTrackDensity).length > 0 ? { per_track_density: perTrackDensity } : {}),
   };
 }
 
-function pickBassInstrument(program: number, genre?: string): InstrumentId {
-  if (program === 42 || program === 43 || genre === "classical" || genre === "soundtrack") {
+export function pickBassInstrument(program: number, genre?: string): InstrumentId {
+  if (program === 42 || program === 43) {
     return hasInstrument("contrabass") ? "contrabass" : "piano";
   }
-  return hasInstrument("contrabass-pizz") ? "contrabass-pizz" : "contrabass";
+  if (program === 32) {
+    return hasInstrument("contrabass-pizz") ? "contrabass-pizz" : "contrabass";
+  }
+  if (program === 34) {
+    return hasInstrument("electric-bass-pick") ? "electric-bass-pick" : "electric-bass-finger";
+  }
+  if (program === 35) {
+    return hasInstrument("fretless-bass") ? "fretless-bass" : "electric-bass-finger";
+  }
+  if (program === 36 || program === 37) {
+    return hasInstrument("slap-bass") ? "slap-bass" : "electric-bass-finger";
+  }
+  if (program === 38 || program === 39) {
+    return hasInstrument("synth-bass") ? "synth-bass" : "electric-bass-finger";
+  }
+
+  const g = (genre ?? "").trim().toLowerCase();
+  if (g === "classical" || g === "soundtrack" || g === "cinematic") {
+    return hasInstrument("contrabass") ? "contrabass" : "piano";
+  }
+  if (g === "jazz" || g === "bossa" || g === "bossa nova" || g === "latin" || g === "acoustic" || g === "folk") {
+    return hasInstrument("contrabass-pizz") ? "contrabass-pizz" : "contrabass";
+  }
+  if (
+    g === "electronic" ||
+    g === "dance-electronic" ||
+    g === "trap" ||
+    g === "edm" ||
+    g === "house" ||
+    g === "techno" ||
+    g === "trance" ||
+    g === "synthwave"
+  ) {
+    return hasInstrument("synth-bass") ? "synth-bass" : "electric-bass-finger";
+  }
+  return hasInstrument("electric-bass-finger") ? "electric-bass-finger" : "contrabass-pizz";
+}
+
+export function pickDrumInstrument(genre?: string): InstrumentId {
+  const g = (genre ?? "").trim().toLowerCase();
+  if (
+    g === "trap" ||
+    g === "electronic" ||
+    g === "dance-electronic" ||
+    g === "edm" ||
+    g === "house" ||
+    g === "techno" ||
+    g === "lofi" ||
+    g === "lo-fi" ||
+    g === "rnb" ||
+    g === "r&b" ||
+    g === "hip-hop"
+  ) {
+    return hasInstrument("drum-808") ? "drum-808" : "drum-kit-studio";
+  }
+  return hasInstrument("drum-kit-studio") ? "drum-kit-studio" : "drum-808";
+}
+
+const INPAINT_EPS = 1e-6;
+
+function mergeInpaintedBassline(
+  existing: readonly BassNote[],
+  generated: readonly BassNote[],
+  startBeat: number,
+  endBeat: number,
+): BassNote[] {
+  const kept: BassNote[] = [];
+  for (const n of existing) {
+    const nEnd = n.start + n.duration;
+    if (nEnd <= startBeat + INPAINT_EPS || n.start >= endBeat - INPAINT_EPS) {
+      kept.push({ ...n });
+      continue;
+    }
+    if (n.start < startBeat - INPAINT_EPS) {
+      const trimmed = startBeat - n.start;
+      if (trimmed >= BASS_MIN_DURATION - INPAINT_EPS) {
+        kept.push({ ...n, duration: trimmed });
+      }
+    }
+    if (nEnd > endBeat + INPAINT_EPS) {
+      const trimmed = nEnd - endBeat;
+      if (trimmed >= BASS_MIN_DURATION - INPAINT_EPS) {
+        kept.push({ ...n, id: newBassNoteId(), start: endBeat, duration: trimmed });
+      }
+    }
+  }
+
+  const windowNotes: BassNote[] = [];
+  for (const n of generated) {
+    if (n.start >= startBeat - INPAINT_EPS && n.start < endBeat - INPAINT_EPS) {
+      const end = Math.min(endBeat, n.start + n.duration);
+      const dur = end - n.start;
+      if (dur >= BASS_MIN_DURATION - INPAINT_EPS) {
+        windowNotes.push({ ...n, duration: dur });
+      }
+    }
+  }
+
+  return normalizeBassMonophonic([...kept, ...windowNotes]);
+}
+
+function mergeInpaintedDrums(
+  existing: readonly DrumNote[],
+  generated: readonly DrumNote[],
+  startBeat: number,
+  endBeat: number,
+): DrumNote[] {
+  const kept = existing
+    .filter((n) => n.start < startBeat - INPAINT_EPS || n.start >= endBeat - INPAINT_EPS)
+    .map((n) => ({ ...n }));
+  const windowHits = generated
+    .filter((n) => n.start >= startBeat - INPAINT_EPS && n.start < endBeat - INPAINT_EPS)
+    .map((n) => ({ ...n }));
+  return normalizeDrums([...kept, ...windowHits]);
 }
 
 function chordsFromSymbolEventsInBar(
@@ -702,12 +957,26 @@ function chordsFromSymbolEventsInBar(
 export function generationResultToBlockPatch(
   result: GenerationResult,
   params: {
-    mode: GenerationMode;
+    mode: AIGenMode;
     meter: Meter;
     scaleCtx: ScaleContext | null;
     melodyGrid?: number;
+    drumsGrid?: number;
+    bassGrid?: number;
     currentBassInstrument?: InstrumentId;
+    currentDrumsInstrument?: InstrumentId;
+    requestedRoles?: TrackRole[];
+    targetRoles?: TrackRole[];
+    includeDrums?: boolean;
+    includeBass?: boolean;
     inpaintRoles?: TrackRole[];
+    inpaintRange?: {
+      startBar: number;
+      endBar: number;
+      roles?: TrackRole[];
+    };
+    existingBassline?: readonly BassNote[];
+    existingDrums?: readonly DrumNote[];
     syncKey?: boolean;
   },
 ): AIBlockPatch {
@@ -716,8 +985,18 @@ export function generationResultToBlockPatch(
     meter,
     scaleCtx,
     melodyGrid = 0.25,
+    drumsGrid = 0.25,
+    bassGrid = 0.25,
     currentBassInstrument,
+    currentDrumsInstrument,
+    requestedRoles,
+    targetRoles,
+    includeDrums,
+    includeBass,
     inpaintRoles,
+    inpaintRange,
+    existingBassline,
+    existingDrums,
     syncKey = false,
   } = params;
 
@@ -725,20 +1004,58 @@ export function generationResultToBlockPatch(
   const beatsPerBar = Math.max(1, meter[0]);
   const barTicks = beatsToTicks(beatsPerBar, meter, AI_PPQ);
 
+  const explicitRequested = requestedRoles?.length
+    ? Array.from(new Set(requestedRoles))
+    : targetRoles?.length
+      ? Array.from(new Set(targetRoles))
+      : undefined;
+
+  const effectiveInpaintRoles =
+    inpaintRange?.roles?.length
+      ? inpaintRange.roles
+      : inpaintRoles?.length
+        ? inpaintRoles
+        : explicitRequested ?? (["chords", "melody"] as TrackRole[]);
+
   const wantsChords =
-    mode === "harmonize" ||
-    mode === "full" ||
-    (mode === "inpaint" && (inpaintRoles ?? ["chords", "melody"]).includes("chords"));
+    mode === "inpaint"
+      ? effectiveInpaintRoles.includes("chords")
+      : explicitRequested
+        ? explicitRequested.includes("chords")
+        : mode === "harmonize" || mode === "full" || mode === "custom";
 
   const wantsMelody =
-    mode === "melody" ||
-    mode === "full" ||
-    (mode === "inpaint" && (inpaintRoles ?? ["chords", "melody"]).includes("melody"));
+    mode === "inpaint"
+      ? effectiveInpaintRoles.includes("melody")
+      : explicitRequested
+        ? explicitRequested.includes("melody")
+        : mode === "melody" || mode === "full" || mode === "custom";
 
   const chordsTrack =
     result.tracks.find((t) => t.role === "chords") ?? result.tracks.find((t) => t.role === "pad");
   const melodyTrack = result.tracks.find((t) => t.role === "melody");
   const bassTrack = result.tracks.find((t) => t.role === "bass");
+  const drumsTrack = result.tracks.find((t) => t.role === "drums");
+
+  const wantsBass =
+    mode === "inpaint"
+      ? effectiveInpaintRoles.includes("bass")
+      : explicitRequested
+        ? explicitRequested.includes("bass")
+        : includeBass !== undefined
+          ? includeBass || mode === "bass"
+          : mode === "bass" || mode === "harmonize" || mode === "full" || mode === "custom";
+
+  const wantsDrums =
+    mode === "inpaint"
+      ? effectiveInpaintRoles.includes("drums")
+      : explicitRequested
+        ? explicitRequested.includes("drums")
+        : includeDrums !== undefined
+          ? includeDrums || mode === "drums"
+          : mode === "drums" ||
+            ((mode === "full" || mode === "custom") &&
+              Boolean(drumsTrack && !drumsTrack.name.endsWith("(Input)")));
 
   if (wantsChords) {
     const notes = chordsTrack?.notes ?? [];
@@ -820,8 +1137,32 @@ export function generationResultToBlockPatch(
     patch.melody = noteEventsToMelody(melodyTrack.notes, meter, melodyGrid, AI_PPQ);
   }
 
-  if (bassTrack && bassTrack.notes.length > 0 && !currentBassInstrument) {
-    patch.bassInstrument = pickBassInstrument(bassTrack.program, result.theoretical_plan?.genre);
+  if (wantsBass && bassTrack && bassTrack.notes.length > 0) {
+    const convertedBass = noteEventsToBassline(bassTrack.notes, AI_PPQ, bassGrid, meter);
+    if (mode === "inpaint" && inpaintRange && existingBassline !== undefined) {
+      const startBeat = Math.max(0, inpaintRange.startBar) * beatsPerBar;
+      const endBeat = Math.max(inpaintRange.startBar + 1, inpaintRange.endBar) * beatsPerBar;
+      patch.bassline = mergeInpaintedBassline(existingBassline, convertedBass, startBeat, endBeat);
+    } else {
+      patch.bassline = convertedBass;
+    }
+    if (!currentBassInstrument) {
+      patch.bassInstrument = pickBassInstrument(bassTrack.program, result.theoretical_plan?.genre);
+    }
+  }
+
+  if (wantsDrums && drumsTrack && drumsTrack.notes.length > 0) {
+    const convertedDrums = noteEventsToDrums(drumsTrack.notes, AI_PPQ, drumsGrid, meter);
+    if (mode === "inpaint" && inpaintRange && existingDrums !== undefined) {
+      const startBeat = Math.max(0, inpaintRange.startBar) * beatsPerBar;
+      const endBeat = Math.max(inpaintRange.startBar + 1, inpaintRange.endBar) * beatsPerBar;
+      patch.drums = mergeInpaintedDrums(existingDrums, convertedDrums, startBeat, endBeat);
+    } else {
+      patch.drums = convertedDrums;
+    }
+    if (!currentDrumsInstrument) {
+      patch.drumsInstrument = pickDrumInstrument(result.theoretical_plan?.genre);
+    }
   }
 
   if (syncKey && result.camelot_key) {

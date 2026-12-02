@@ -144,6 +144,28 @@ class GenerationRequest(BaseModel):
     temperature: float = Field(default=1.0, ge=0.1, le=2.0, description="Sampling temperature")
     seed: Optional[int] = Field(default=None, description="Random seed for reproducibility")
     model_name: str = Field(default="expressive_medium", description="MIDI-GPT checkpoint identifier")
+    harmonic_strictness: Literal["strict", "balanced", "creative"] = Field(
+        default="balanced",
+        description="Pitch mask harmonic strictness mode: strict, balanced, or creative",
+    )
+    top_p: float = Field(default=0.92, ge=0.1, le=1.0, description="Nucleus sampling top-p")
+    top_k: int = Field(default=0, ge=0, le=200, description="Top-k sampling cutoff (0=disabled)")
+    num_candidates: int = Field(
+        default=1, ge=1, le=4, description="Number of variation candidates for Best-of-N selection"
+    )
+    auto_repair: bool = Field(
+        default=True, description="Whether to run post-generation symbolic auto-repair cascade"
+    )
+    remix_strength: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Optional remix variation strength (0.0-1.0) when regenerating primer tracks",
+    )
+    per_track_density: Dict[TrackRole, int] = Field(
+        default_factory=dict,
+        description="Optional per-role rhythmic density override (1-10 scale)",
+    )
 
 
 class TheoreticalPlan(BaseModel):
@@ -178,6 +200,14 @@ class ValidationReport(BaseModel):
     voice_leading_score: float = 1.0
     out_of_scale_bars: List[int] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
+    overall_score: float = Field(default=1.0, ge=0.0, le=1.0)
+    failed_bars: List[int] = Field(default_factory=list)
+    failed_roles: List[TrackRole] = Field(default_factory=list)
+    suggestions: List[str] = Field(default_factory=list)
+    repair_applied: bool = False
+    repair_summary: Optional[str] = None
+    candidates_evaluated: int = 1
+    metrics_by_role: Dict[str, float] = Field(default_factory=dict)
 
 
 class GeneratedTrack(BaseModel):

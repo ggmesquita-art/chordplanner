@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { keyLabel } from "../../core/view";
 import { parseSongFile, SongFileError, type SongFile } from "../../export/json";
+import { parseMidiFile, type ParsedMidiFile } from "../../export/midiImport";
 import { selectDirty, useStore } from "../../state/store";
 import { stopPlayback } from "../hooks";
 import { SAVE_ERROR } from "../SharedLink";
 import { usePopover } from "../usePopover";
+import { MidiImportModal } from "./MidiImportModal";
 
 const dateFmt = new Intl.DateTimeFormat("pt-BR", { dateStyle: "short", timeStyle: "short" });
 
@@ -26,7 +28,9 @@ export function FileMenu() {
   const [flash, setFlash] = useState<"ok" | "error" | null>(null);
   const [saveFailed, setSaveFailed] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
+  const [midiModal, setMidiModal] = useState<ParsedMidiFile | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const midiInput = useRef<HTMLInputElement>(null);
 
   /** Executa um salvamento e mostra o resultado; devolve se gravou. */
   const attempt = (fn: () => boolean): boolean => {
@@ -67,6 +71,21 @@ export function FileMenu() {
       setImportError(e instanceof SongFileError ? e.message : "Não foi possível ler o arquivo.");
     }
     if (fileInput.current) fileInput.current.value = "";
+  };
+
+  const onImportMidi = async (file: File | undefined) => {
+    if (!file) return;
+    setImportError(null);
+    try {
+      if (file.size > MAX_IMPORT_BYTES) throw new Error("Arquivo grande demais.");
+      const buffer = await file.arrayBuffer();
+      const parsed = parseMidiFile(buffer, file.name);
+      setMidiModal(parsed);
+      setMenuOpen(false);
+    } catch (e) {
+      setImportError(e instanceof Error ? e.message : "Não foi possível ler o arquivo MIDI.");
+    }
+    if (midiInput.current) midiInput.current.value = "";
   };
 
   const run = (p: NonNullable<Pending>) => {
@@ -188,6 +207,9 @@ export function FileMenu() {
               <button className="btn" onClick={() => fileInput.current?.click()}>
                 Importar arquivo…
               </button>
+              <button className="btn" onClick={() => midiInput.current?.click()}>
+                Importar MIDI (.mid)
+              </button>
               {importError && (
                 <div className="warn-bar small" role="alert">
                   {importError}
@@ -198,6 +220,8 @@ export function FileMenu() {
         )}
       </div>
       <input ref={fileInput} type="file" accept=".json,application/json" hidden aria-label="Importar arquivo" onChange={(e) => void onImport(e.target.files?.[0])} />
+      <input ref={midiInput} type="file" accept=".mid,.midi,audio/midi" hidden aria-label="Importar MIDI" onChange={(e) => void onImportMidi(e.target.files?.[0])} />
+      {midiModal && <MidiImportModal parsed={midiModal} onClose={() => setMidiModal(null)} />}
     </div>
   );
 }

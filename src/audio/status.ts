@@ -3,19 +3,23 @@
 
 export type LoadStatus = "idle" | "loading" | "ready" | "error";
 
-export type TrackBus = "chords" | "melody";
+export type TrackBus = "chords" | "melody" | "drums" | "bass";
+export const TRACK_BUSES: readonly TrackBus[] = ["chords", "melody", "drums", "bass"];
 export type TrackMix = { volume: number; muted: boolean; solo: boolean };
-export type MixerState = { chords: TrackMix; melody: TrackMix };
+export type MixerState = Record<TrackBus, TrackMix>;
 
 export const DEFAULT_MIXER: MixerState = {
   chords: { volume: 1, muted: false, solo: false },
   melody: { volume: 1, muted: false, solo: false },
+  drums: { volume: 1, muted: false, solo: false },
+  bass: { volume: 1, muted: false, solo: false },
 };
 
 /** Ganho efetivo (0..1.5) de uma pista considerando mute e solo. */
 export function computeTrackGain(mix: MixerState, track: TrackBus): number {
-  const anySolo = mix.chords.solo || mix.melody.solo;
+  const anySolo = TRACK_BUSES.some((b) => mix[b]?.solo);
   const t = mix[track];
+  if (!t) return 1;
   if (anySolo && !t.solo) return 0;
   if (t.muted) return 0;
   return Math.max(0, Math.min(1.5, Number.isFinite(t.volume) ? t.volume : 1));

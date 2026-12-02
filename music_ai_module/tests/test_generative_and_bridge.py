@@ -129,10 +129,18 @@ def test_controls_mapper_mappings_and_genre() -> None:
     # Context track 0 has no bars
     assert midigpt_req.tracks[0].bars == []
     assert midigpt_req.tracks[0].ignore is False
-    # Bass track 1 has pitch_mask with C major scale and bass range
+    # Bass track 1 has pitch_mask with C major scale and Gaussian bass range shape
     bass_pm = midigpt_req.tracks[1].controls["pitch_mask"]
     assert bass_pm["pitch_classes"] == [0, 2, 4, 5, 7, 9, 11]
-    assert bass_pm["shape"] == {"type": "uniform", "min": 28, "max": 55}
+    assert bass_pm["shape"] == {"type": "normal", "mean": 41.5, "std": 9.0}
+    assert midigpt_req.tracks[1].attributes["silence_proportion"] == 1
+    assert midigpt_req.tracks[1].attributes["pitch_range"] == 27
+    assert midigpt_req.tracks[1].attributes["nomml"] == 12
+    assert midigpt_req.tracks[1].bar_attributes[0]["pitch_class_set"] >= 1
+    assert midigpt_req.config.top_p == pytest.approx(0.92)
+    assert midigpt_req.config.top_k == 0
+    assert midigpt_req.config.temperature_escalation == pytest.approx(1.15)
+    assert midigpt_req.config.mask_k == 1
     # Drums track 2 MUST NOT have pitch_mask
     assert "pitch_mask" not in midigpt_req.tracks[2].controls
 
@@ -391,3 +399,225 @@ def test_sample_request_fixture_end_to_end() -> None:
     assert len(app_tracks) == 2
     assert len(app_tracks[0].chord_symbols) == 4
     assert app_tracks[0].chord_symbols[0].symbol == "Am"
+
+
+def test_controls_mapper_harmonic_strictness_modes() -> None:
+    mapper = ControlsMapper()
+    plan = TheoreticalPlan(
+        camelot_key=CamelotKey._8A,
+        tonic_pc=9,
+        tonic_name="A",
+        scale_id="minor",
+        scale_pitches=[9, 11, 0, 2, 4, 5, 7],
+        genre="lofi",
+        total_bars=4,
+        chord_progression_per_bar=["Am7", "Dm7", "E7", "Am7"],
+        target_roles_order=[TrackRole.CHORDS, TrackRole.MELODY],
+        primer_python_code="",
+    )
+
+    # strict: only scale_pitches (G#=8 excluded even with E7 in plan)
+    req_strict = GenerationRequest(
+        camelot_key=CamelotKey._8A, harmonic_strictness="strict"
+    )
+    pm_strict = mapper.build_pitch_mask(TrackRole.CHORDS, req_strict, plan)
+    assert pm_strict is not None
+    assert 8 not in pm_strict["pitch_classes"]
+    assert pm_strict["shape"]["type"] == "normal"
+
+    # balanced: union of scale_pitches + E7 chord tones (G#=8 included!)
+    req_balanced = GenerationRequest(
+        camelot_key=CamelotKey._8A, harmonic_strictness="balanced"
+    )
+    pm_balanced = mapper.build_pitch_mask(TrackRole.CHORDS, req_balanced, plan)
+    assert pm_balanced is not None
+    assert 8 in pm_balanced["pitch_classes"]
+    assert set(plan.scale_pitches).issubset(set(pm_balanced["pitch_classes"]))
+    assert pm_balanced["shape"]["type"] == "normal"
+
+    # creative: Gaussian register preference only, no pitch_classes block
+    req_creative = GenerationRequest(
+        camelot_key=CamelotKey._8A, harmonic_strictness="creative"
+    )
+    pm_creative = mapper.build_pitch_mask(TrackRole.MELODY, req_creative, plan)
+    assert pm_creative is not None
+    assert "pitch_classes" not in pm_creative
+    assert pm_creative["shape"]["type"] == "normal"
+    assert mapper.build_pitch_mask(TrackRole.DRUMS, req_creative, plan) is None
+
+
+def test_controls_mapper_attributes_filtering_and_duration_calibration() -> None:
+    mapper = ControlsMapper()
+    plan = _make_sample_plan(total_bars=4)
+    req = GenerationRequest(
+        camelot_key=CamelotKey._8A,
+        per_track_density={TrackRole.DRUMS: 9, TrackRole.MELODY: 7},
+        use_microtiming=False,
+        model_name="expressive_medium",
+    )
+
+    # Duration calibration per role with relative 0.1..1.0 defaults
+    pad_attrs, _ = mapper.build_track_attributes(TrackRole.PAD, [0, 1, 2, 3], req, plan)
+    chords_attrs, _ = mapper.build_track_attributes(TrackRole.CHORDS, [0, 1, 2, 3], req, plan)
+    bass_attrs, _ = mapper.build_track_attributes(TrackRole.BASS, [0, 1, 2, 3], req, plan)
+    mel_attrs, _ = mapper.build_track_attributes(TrackRole.MELODY, [0, 1, 2, 3], req, plan)
+
+    assert pad_attrs["min_note_duration"] in (2, 3)
+    assert pad_attrs["max_note_duration"] in (4, 5)
+    assert chords_attrs["min_note_duration"] in (2, 3)
+    assert chords_attrs["max_note_duration"] in (4, 5)
+    assert bass_attrs["max_note_duration"] <= 4
+    assert mel_attrs["max_note_duration"] <= 3
+    assert pad_attrs["silence_proportion"] == 0
+    assert mel_attrs["nomml"] == 2  # use_microtiming=False
+
+    # per_track_density overrides density for DRUMS
+    _, drum_bars = mapper.build_track_attributes(TrackRole.DRUMS, [0, 1], req, plan)
+    assert drum_bars[0]["bar_note_density"] == 8  # quantize_density(9) == 8
+
+    # Live analyzer filtering on yellow_small drops unsupported attributes like nomml & silence_proportion
+    mm = ModelManager.get_instance()
+    yellow_analyzer = mm.get_engine("yellow_small")._analyzer
+    req_yellow = req.model_copy(update={"model_name": "yellow_small"})
+    y_attrs, y_bar_attrs = mapper.build_track_attributes(
+        TrackRole.CHORDS, [0, 1], req_yellow, plan, analyzer=yellow_analyzer
+    )
+    assert "nomml" not in y_attrs
+    assert "silence_proportion" not in y_attrs
+    assert "key_signature" not in y_attrs
+    assert "min_note_duration" in y_attrs
+    assert y_bar_attrs == {}
+
+
+def test_isolated_generation_preserves_other_user_tracks() -> None:
+    """
+    When user sends CHORDS, MELODY, BASS, DRUMS and targets ONLY ['drums'],
+    CHORDS, MELODY, and BASS must remain 100% untouched while DRUMS is generated.
+    """
+    req = GenerationRequest(
+        bpm=120,
+        camelot_key=CamelotKey._8A,
+        tonic_pc=9,
+        scale_id="minor",
+        genre="rock",
+        section_lengths=[4],
+        input_tracks=[
+            TrackInput(
+                role=TrackRole.CHORDS,
+                program=0,
+                notes=[
+                    NoteEvent(pitch=57, start_tick=b * 1920, end_tick=b * 1920 + 1920, velocity=80)
+                    for b in range(4)
+                ],
+            ),
+            TrackInput(
+                role=TrackRole.MELODY,
+                program=80,
+                notes=[
+                    NoteEvent(pitch=72, start_tick=b * 1920, end_tick=b * 1920 + 480, velocity=85)
+                    for b in range(4)
+                ],
+            ),
+            TrackInput(
+                role=TrackRole.BASS,
+                program=33,
+                notes=[
+                    NoteEvent(pitch=45, start_tick=b * 1920, end_tick=b * 1920 + 960, velocity=88)
+                    for b in range(4)
+                ],
+            ),
+            TrackInput(
+                role=TrackRole.DRUMS,
+                program=128,
+                notes=[NoteEvent(pitch=36, start_tick=0, end_tick=240, velocity=90)],
+            ),
+        ],
+        target_tracks=[TrackRole.DRUMS],
+        model_name="yellow_small",
+        seed=11,
+    )
+    user_score, _ = AppExporter.request_to_score(req)
+    wrapper = MidiGPTWrapper()
+    out_score, out_roles = wrapper.accompany(user_score, req, plan=_make_sample_plan(total_bars=4))
+
+    assert out_roles == [TrackRole.CHORDS, TrackRole.MELODY, TrackRole.BASS, TrackRole.DRUMS]
+    # Non-target user tracks preserved identically
+    for t_idx in (0, 1, 2):
+        orig_sig = [
+            [(n.pitch, n.onset_ticks, n.duration_ticks) for n in b.notes]
+            for b in user_score.tracks[t_idx].bars
+        ]
+        out_sig = [
+            [(n.pitch, n.onset_ticks, n.duration_ticks) for n in b.notes]
+            for b in out_score.tracks[t_idx].bars
+        ]
+        assert out_sig == orig_sig
+
+    # Target DRUMS track populated
+    assert sum(len(b.notes) for b in out_score.tracks[3].bars) > 0
+
+
+def test_primer_merge_and_remix_control_and_best_of_n() -> None:
+    """
+    Verify primer tracks missing from user_score are merged for target_tracks with
+    `remix` control, and num_candidates > 1 invokes Best-of-N selection.
+    """
+    plan = _make_sample_plan(total_bars=4)
+    req = GenerationRequest(
+        bpm=120,
+        camelot_key=CamelotKey._8A,
+        tonic_pc=9,
+        scale_id="minor",
+        genre="pop",
+        section_lengths=[4],
+        input_tracks=[
+            TrackInput(
+                role=TrackRole.MELODY,
+                program=80,
+                notes=[
+                    NoteEvent(pitch=72, start_tick=b * 1920, end_tick=b * 1920 + 960, velocity=85)
+                    for b in range(4)
+                ],
+            )
+        ],
+        target_tracks=[TrackRole.CHORDS, TrackRole.BASS],
+        remix_strength=0.4,
+        num_candidates=2,
+        model_name="expressive_medium",
+        seed=21,
+    )
+    user_score, _ = AppExporter.request_to_score(req)
+    primer_score = Score(
+        tracks=[
+            Track(
+                bars=[
+                    Bar(notes=[Note(pitch=p, velocity=80, onset_ticks=0, duration_ticks=1920) for p in (57, 60, 64)])
+                    for _ in range(4)
+                ],
+                instrument=0,
+                track_type="melodic",
+            ),
+            Track(
+                bars=[
+                    Bar(notes=[Note(pitch=45, velocity=85, onset_ticks=0, duration_ticks=1920)])
+                    for _ in range(4)
+                ],
+                instrument=33,
+                track_type="melodic",
+            ),
+        ],
+        resolution=480,
+        tempo=500000,
+    )
+
+    wrapper = MidiGPTWrapper()
+    candidates, out_roles = wrapper.accompany_candidates(
+        user_score, req, plan=plan, primer_score=primer_score
+    )
+    assert out_roles == [TrackRole.MELODY, TrackRole.CHORDS, TrackRole.BASS]
+    assert len(candidates) >= 1
+    for cand in candidates:
+        # User melody preserved
+        assert [n.pitch for b in cand.tracks[0].bars for n in b.notes] == [72, 72, 72, 72]
+        assert sum(len(b.notes) for b in cand.tracks[1].bars) > 0
+        assert sum(len(b.notes) for b in cand.tracks[2].bars) > 0

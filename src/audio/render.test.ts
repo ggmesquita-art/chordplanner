@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { makeBassNote } from "../core/bassline";
 import { makeChord, makeRest, type Chord } from "../core/chords";
+import { makeDrumNote } from "../core/drums";
 import { makeMelodyNote } from "../core/melody";
-import { expandArrangement, makeSong, type Song } from "../core/song";
+import { expandArrangement, makeBlock, makeSong, type Song } from "../core/song";
 
 vi.mock("../core/voicing", async (orig) => {
   const real = await orig<typeof import("../core/voicing")>();
@@ -241,5 +243,69 @@ describe("Etapa 6 (melodia, N.C. e acordes curtos)", () => {
     for (let i = 0; i < mel.length - 1; i++) {
       expect(mel[i].time + mel[i].duration).toBeLessThanOrEqual(mel[i + 1].time + 1e-6);
     }
+  });
+});
+
+describe("Task 8 (bateria GM e bassline dedicada)", () => {
+  it("renderiza drumEvents sem fitToRange no canal 10 com bus drums e swing em colcheias fracas", () => {
+    const song = makeSong();
+    song.bpm = 120;
+    const b = song.blocks[song.arrangement[0].blockId];
+    b.chords = [makeChord(0, "maj", 4)];
+    b.drums = [makeDrumNote(36, 0, 0.25, 0.9), makeDrumNote(42, 0.5, 0.25, 0.7), makeDrumNote(75, 1, 0.25, 0.8)];
+
+    const ex = expandArrangement(song);
+    const drums = renderNotes(ex, { ...base, fitToInstrument: true, swing: 60 }).filter((n) => n.isDrum);
+    expect(drums).toHaveLength(3);
+    expect(drums.map((d) => d.midi)).toEqual([36, 42, 75]);
+    expect(drums.every((d) => d.channel === 10 && d.track === "drums" && d.eventIndex === -1 && !d.isBass)).toBe(true);
+    expect(drums[0].time).toBe(0);
+    expect(drums[1].time).toBeGreaterThan(0.25);
+  });
+
+  it("renderiza bassEvents no bus bass e canal 3 e suprime o baixo automático de bassInstrument na mesma passada", () => {
+    const song = makeSong();
+    song.bpm = 120;
+    const b1 = song.blocks[song.arrangement[0].blockId];
+    b1.chords = [makeChord(0, "maj", 4)];
+    b1.bassInstrument = "contrabass-pizz";
+    b1.bassline = [makeBassNote(24, 0, 1, 0.9), makeBassNote(43, 1, 1, 0.85)];
+
+    const b2 = makeBlock("Sem Bassline", 1, [makeChord(5, "maj", 4)]);
+    b2.bassInstrument = "cello";
+    song.blocks[b2.id] = b2;
+    song.arrangement.push({ id: "i2", blockId: b2.id, repeat: 1 });
+
+    const ex = expandArrangement(song);
+    const notes = renderNotes(ex, { ...base, fitToInstrument: true, bassChannelFor: () => 4 });
+
+    // Passada 1 (com bassline): não gera nota automática sustentada de contrabass-pizz; usa bassEvents (24 ajustado para 36 em electric-bass-finger).
+    const explicitBass = notes.filter((n) => n.track === "bass");
+    expect(explicitBass).toHaveLength(2);
+    expect(explicitBass.map((n) => n.midi)).toEqual([36, 43]);
+    expect(explicitBass.every((n) => n.isBass && n.channel === 4 && n.eventIndex === -1)).toBe(true);
+    expect(notes.filter((n) => n.instrument === "contrabass-pizz" && n.eventIndex >= 0)).toHaveLength(0);
+
+    // Passada 2 (sem bassline): preserva o comportamento legado de bassInstrument.
+    const legacyBass = notes.filter((n) => n.instrument === "cello" && n.eventIndex >= 0);
+    expect(legacyBass).toHaveLength(1);
+    expect(legacyBass[0].isBass).toBe(true);
+    expect(legacyBass[0].track).toBe("chords");
+    expect(legacyBass[0].midi).toBe(41);
+  });
+
+  it("emite track chords na fundamental sem bassInstrument e preserva voiced[0] dos acordes quando há bassEvents e bassInstrument", () => {
+    const songNoLayer = build([4]);
+    const noLayerNotes = renderNotes(expandArrangement(songNoLayer), base);
+    const rootNote = noLayerNotes.find((n) => n.isBass)!;
+    expect(rootNote).toBeDefined();
+    expect(rootNote.track).toBe("chords");
+    expect(noLayerNotes.every((n) => n.track === "chords")).toBe(true);
+
+    const songWithBoth = build([4], {}, { bassInstrument: "contrabass-pizz", bassline: [makeBassNote(36, 0, 2, 0.9)] });
+    const withBothNotes = renderNotes(expandArrangement(songWithBoth), base);
+    const chordNotes = withBothNotes.filter((n) => n.eventIndex >= 0);
+    expect(chordNotes.map((n) => n.midi)).toEqual([36, 60, 64, 67]);
+    expect(chordNotes.every((n) => n.instrument === "piano" && n.track === "chords" && !n.isBass)).toBe(true);
   });
 });

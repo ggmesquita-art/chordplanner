@@ -3,7 +3,7 @@ import { CATEGORY_NAMES, INSTRUMENTS, getInstrumentDef, type InstrumentCategory 
 import { useStore } from "../../state/store";
 import { NumberField } from "../NumberField";
 
-const CATEGORIES = Object.keys(CATEGORY_NAMES) as InstrumentCategory[];
+const CATEGORIES = (Object.keys(CATEGORY_NAMES) as InstrumentCategory[]).filter((cat) => cat !== "drums");
 
 /** Camadas de execução do bloco: baixo com instrumento próprio, bordão e rampa de andamento (§3.8, §3.9). */
 export function BlockPlayback({ blockId }: { blockId: string }) {

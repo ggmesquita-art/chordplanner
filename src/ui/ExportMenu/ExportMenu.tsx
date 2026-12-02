@@ -37,6 +37,8 @@ export function ExportMenu() {
         songToMidi(st.song, {
           channel: st.midi.channel,
           melodyChannel: st.midi.melodyChannel,
+          drumsChannel: st.midi.drumsChannel ?? 10,
+          bassChannel: st.midi.bassChannel ?? 3,
           splitBass: true,
           tonicFor: (id) => blockKey(st, st.song.blocks[id])?.tonic ?? null,
           spellFor,

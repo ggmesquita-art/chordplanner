@@ -1,7 +1,7 @@
 {
   "name": "chordplanner",
   "private": true,
-  "version": "0.2.2",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -17,9 +17,11 @@
   },
   "dependencies": {
     "@tonejs/midi": "^2.0.28",
+    "mido": "^1.0.7",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "smplr": "^1.0.0",
+    "spessasynth_lib": "^4.4.11",
     "tone": "^15.1.22",
     "zustand": "^5.0.15"
   },
@@ -121,5 +123,8 @@
       "artifactName": "${productName}-Setup-${version}.${ext}"
     }
   },
-  "description": "Planejador de progressões de acordes com roda harmônica, arranjo e exportação para DAW e partitura."
+  "description": "Planejador de progressões de acordes com roda harmônica, arranjo e exportação para DAW e partitura.",
+  "allowScripts": {
+    "electron-winstaller@5.4.0": true
+  }
 }

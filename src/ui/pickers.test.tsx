@@ -65,4 +65,47 @@ describe("InstrumentPicker por teclado", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     expect(useStore.getState().song.instrument).not.toBe(before);
   });
+
+  it("filtra por texto ignorando acentos e exibe contador e estado vazio", () => {
+    render(<InstrumentPicker />);
+    fireEvent.click(screen.getByRole("button", { name: /Instrumento/ }));
+    const search = screen.getByRole("combobox", { name: "Buscar instrumento" });
+
+    fireEvent.change(search, { target: { value: "orgao" } });
+    const options = screen.getAllByRole("option");
+    expect(options.length).toBeGreaterThanOrEqual(2);
+    expect(options.some((opt) => opt.textContent?.includes("Órgão Hammond"))).toBe(true);
+    expect(document.querySelector(".picker-count")?.textContent).toContain(`${options.length} instrumentos`);
+
+    fireEvent.change(search, { target: { value: "zzzz-inexistente" } });
+    expect(screen.queryAllByRole("option")).toHaveLength(0);
+    expect(document.querySelector(".picker-empty")?.textContent).toContain("Nenhum instrumento encontrado");
+  });
+
+  it("filtra por pill de categoria e restaura ao clicar em Todos", () => {
+    render(<InstrumentPicker />);
+    fireEvent.click(screen.getByRole("button", { name: /Instrumento/ }));
+
+    const allBefore = screen.getAllByRole("option").length;
+    const synthPill = screen.getByRole("button", { name: "Synth" });
+    fireEvent.click(synthPill);
+
+    expect(synthPill.className).toContain("active");
+    const synthOptions = screen.getAllByRole("option");
+    expect(synthOptions.length).toBeGreaterThan(0);
+    expect(synthOptions.length).toBeLessThan(allBefore);
+    expect(synthOptions.some((opt) => opt.textContent?.includes("Poly analógico"))).toBe(true);
+    expect(synthOptions.some((opt) => opt.textContent?.includes("Piano de cauda"))).toBe(false);
+
+    const todosPill = screen.getByRole("button", { name: "Todos" });
+    fireEvent.click(todosPill);
+    expect(todosPill.className).toContain("active");
+    expect(screen.getAllByRole("option").length).toBe(allBefore);
+  });
+
+  it("oculta pills de categoria quando há apenas 1 categoria disponível (filter='drums')", () => {
+    render(<InstrumentPicker filter="drums" />);
+    fireEvent.click(screen.getByRole("button", { name: /Instrumento/ }));
+    expect(document.querySelector(".picker-cats")).toBeNull();
+  });
 });

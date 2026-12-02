@@ -49,10 +49,12 @@ export function songToAbc(song: Song, opts: AbcOptions = {}): string {
   let g = 0;
   const cellsOf = segments.map((s) => s.bars.map((b) => barCells(b, s.meter)));
   const melCellsOf = hasMelody ? segments.map((s) => s.melodyBars.map((b) => melodyBarCells(b, s.meter))) : [];
+  const bassCellsOf = segments.map((s) => (s.hasExplicitBass ? s.bassBars.map((b) => melodyBarCells(b, s.meter)) : []));
   segments.forEach((s, i) => {
     g = gcd(g, barCapacity(s.meter));
     for (const bar of cellsOf[i]) for (const c of bar) g = gcd(g, c.durDiv);
     if (hasMelody) for (const bar of melCellsOf[i]) for (const c of bar) g = gcd(g, c.durDiv);
+    if (s.hasExplicitBass) for (const bar of bassCellsOf[i]) for (const c of bar) g = gcd(g, c.durDiv);
   });
   let unit = 1;
   while (g > 0 && g % (unit * 2) === 0 && unit * 2 <= MAX_UNIT) unit *= 2;
@@ -89,6 +91,7 @@ export function songToAbc(song: Song, opts: AbcOptions = {}): string {
     const bass: string[] = [];
     cellsOf[si].forEach((cells, bi) => {
       trackers.forEach((t) => t.startBar());
+      const bCells = seg.hasExplicitBass ? (bassCellsOf[si]?.[bi] ?? []) : null;
       if (hasMelody) {
         const mCells = melCellsOf[si]?.[bi] ?? [];
         melodyBarsOut.push(
@@ -97,14 +100,22 @@ export function songToAbc(song: Song, opts: AbcOptions = {}): string {
             .join(" "),
         );
         treble.push(cells.map((cell) => cellAbc(cell, 0, seg, trackers[1], mult, undefined)).join(" "));
-        bass.push(cells.map((cell) => cellAbc(cell, 1, seg, trackers[2], mult)).join(" "));
+        bass.push(
+          bCells
+            ? bCells.map((cell) => melodyCellAbc(cell, seg, trackers[2], mult)).join(" ")
+            : cells.map((cell) => cellAbc(cell, 1, seg, trackers[2], mult)).join(" "),
+        );
       } else {
-        const render = (voice: 0 | 1): string =>
+        treble.push(
           cells
-            .map((cell, ci) => cellAbc(cell, voice, seg, trackers[voice], mult, bi === 0 && ci === 0 ? seg.label : undefined))
-            .join(" ");
-        treble.push(render(0));
-        bass.push(render(1));
+            .map((cell, ci) => cellAbc(cell, 0, seg, trackers[0], mult, bi === 0 && ci === 0 ? seg.label : undefined))
+            .join(" "),
+        );
+        bass.push(
+          bCells
+            ? bCells.map((cell) => melodyCellAbc(cell, seg, trackers[1], mult)).join(" ")
+            : cells.map((cell) => cellAbc(cell, 1, seg, trackers[1], mult)).join(" "),
+        );
       }
     });
 

@@ -7,6 +7,7 @@ import type { Expanded, PlaybackPattern, TimedChord } from "../core/song";
 import { barLinesWithin, isCompound, rampSeconds, secondsPerBeat, swingOffset } from "../core/timeline";
 import { fitToRange, voiceChord } from "../core/voicing";
 import { getInstrumentDef, type InstrumentDef } from "./instruments";
+import type { TrackBus } from "./status";
 
 export type NoteEvent = {
   midi: number;
@@ -21,7 +22,11 @@ export type NoteEvent = {
   isBass: boolean;
   /** Nota pertencente à pista de melodia. */
   isMelody?: boolean;
-  /** Índice do acorde em `expanded.events` (-1 para eventos da melodia). */
+  /** Nota pertencente à pista de bateria GM. */
+  isDrum?: boolean;
+  /** Bus de mixagem da nota. */
+  track?: TrackBus;
+  /** Índice do acorde em `expanded.events` (-1 para eventos de melodia, bateria ou bassline). */
   eventIndex: number;
   instrument: string;
 };
@@ -34,6 +39,8 @@ export type RenderOptions = {
   humanize: boolean;
   channelFor?: (blockId: string) => number;
   melodyChannelFor?: (blockId: string) => number;
+  drumsChannelFor?: (blockId: string) => number;
+  bassChannelFor?: (blockId: string) => number;
   rng?: () => number;
   /** Tônica (pitch class 0–11) do bloco, para o bordão; null/ausente = sem bordão. */
   tonicFor?: (blockId: string) => number | null;
@@ -99,6 +106,7 @@ export function strike(notes: number[], start: number, duration: number, velocit
 export function renderNotes(expanded: Expanded, opts: RenderOptions): NoteEvent[] {
   const rng = opts.rng ?? Math.random;
   const out: NoteEvent[] = [];
+  const passesWithBassline = new Set((expanded.bassEvents ?? []).map((b) => `${b.itemIndex}:${b.repetition}`));
   let prevNotes: number[] | null = null;
   let prevPass = "";
 
@@ -113,8 +121,9 @@ export function renderNotes(expanded: Expanded, opts: RenderOptions): NoteEvent[
     const voiced = voiceChord(ev.chord, opts.voiceLeading ? prevNotes : null);
     if (opts.voiceLeading) prevNotes = voiced;
 
-    // Camada de baixo: a nota grave do voicing sai no instrumento próprio; o resto, no do acorde.
-    const layerDef = ev.bassInstrument && voiced.length > 1 ? getInstrumentDef(ev.bassInstrument) : null;
+    // Camada de baixo: quando há bassline explícita na passada, suprime o baixo automático de `bassInstrument`.
+    const hasExplicitBass = passesWithBassline.has(pass);
+    const layerDef = !hasExplicitBass && ev.bassInstrument && voiced.length > 1 ? getInstrumentDef(ev.bassInstrument) : null;
     const layerNote0 = layerDef ? (opts.fitToInstrument ? fitToRange([voiced[0]], layerDef.range).notes[0] : voiced[0]) : undefined;
     const upper = layerDef ? voiced.slice(1) : voiced;
     const notes0 = opts.fitToInstrument ? fitToRange(upper, def.range).notes : upper;
@@ -131,17 +140,17 @@ export function renderNotes(expanded: Expanded, opts: RenderOptions): NoteEvent[
       bassDropped = true;
     }
     if (!notes.length && layerNote === undefined) return;
-    const bass = !layerDef && voiced.length > 1 && !bassDropped ? notes[0] : null;
+    const bass = !hasExplicitBass && !layerDef && voiced.length > 1 && !bassDropped ? notes[0] : null;
     const channel = opts.channelFor?.(ev.blockId) ?? 1;
     const pattern: PlaybackPattern = opts.fitToInstrument && def.polyphony === "mono" && ev.pattern === "block" ? "arp-up" : ev.pattern;
     const strum = opts.humanize ? strumFor(def) : 0;
-    const push = (hits: Hit[]) => hits.forEach((h) => out.push({ ...h, channel, isBass: h.midi === bass, eventIndex, instrument: ev.instrument }));
+    const push = (hits: Hit[]) => hits.forEach((h) => out.push({ ...h, channel, isBass: h.midi === bass, track: "chords", eventIndex, instrument: ev.instrument }));
     const at = (beat: number) => secAt(ev, beat);
 
     if (layerNote !== undefined && ev.bassInstrument) {
       // Uma vez por acorde, no início, sustentado até o fim.
       const [h] = strike([layerNote], ev.startSec, ev.durationSec * 0.97, pattern === "block" || pattern === "comping" ? 0.75 : 0.7, 0, opts.humanize, rng);
-      out.push({ ...h, channel, isBass: true, eventIndex, instrument: ev.bassInstrument });
+      out.push({ ...h, channel, isBass: true, track: "chords", eventIndex, instrument: ev.bassInstrument });
     }
     if (!notes.length) return;
 
@@ -191,17 +200,22 @@ export function renderNotes(expanded: Expanded, opts: RenderOptions): NoteEvent[
     }
   });
 
+  const swingTiming = (blockBeat: number, startSec: number, durationSec: number, bpm: number, minDur = 0.005, trimFrac = 0.96) => {
+    const isWeakEighth = Math.abs((blockBeat % 1) - 0.5) < 1e-4;
+    const swingSec = opts.swing > 0 && isWeakEighth ? swingOffset(opts.swing, 1) * (60 / bpm) : 0;
+    const maxSwing = Math.min(swingSec, Math.max(0, durationSec * 0.45));
+    const time = startSec + maxSwing;
+    const avail = Math.max(minDur, durationSec - maxSwing);
+    const duration = Math.min(avail, Math.max(minDur, avail * trimFrac));
+    return { time, duration };
+  };
+
   // Pista de melodia: notas monofônicas com suporte a swing em colcheias fracas e tessitura do timbre.
   for (const m of expanded.melodyEvents ?? []) {
     const def = getInstrumentDef(m.instrument);
     const midi = opts.fitToInstrument ? fitToRange([m.note.pitch], def.range).notes[0] : m.note.pitch;
     if (midi === undefined) continue;
-    const isWeakEighth = Math.abs((m.blockBeat % 1) - 0.5) < 1e-4;
-    const swingSec = opts.swing > 0 && isWeakEighth ? swingOffset(opts.swing, 1) * (60 / m.bpm) : 0;
-    const maxSwing = Math.min(swingSec, Math.max(0, m.durationSec * 0.45));
-    const time = m.startSec + maxSwing;
-    const avail = Math.max(0.005, m.durationSec - maxSwing);
-    const duration = Math.min(avail, Math.max(0.005, avail * 0.96));
+    const { time, duration } = swingTiming(m.blockBeat, m.startSec, m.durationSec, m.bpm);
     out.push({
       midi,
       time,
@@ -210,8 +224,46 @@ export function renderNotes(expanded: Expanded, opts: RenderOptions): NoteEvent[
       channel: opts.melodyChannelFor?.(m.blockId) ?? 2,
       isBass: false,
       isMelody: true,
+      track: "melody",
       eventIndex: -1,
       instrument: m.instrument,
+    });
+  }
+
+  // Pista de bateria GM: preserva exatamente os pitches GM (nunca passa por fitToRange).
+  for (const d of expanded.drumEvents ?? []) {
+    const midi = Math.round(d.note.pitch);
+    const { time, duration } = swingTiming(d.blockBeat, d.startSec, d.durationSec, d.bpm, 0.02, 1);
+    out.push({
+      midi,
+      time,
+      duration,
+      velocity: d.note.velocity ?? 0.85,
+      channel: opts.drumsChannelFor?.(d.blockId) ?? 10,
+      isBass: false,
+      isDrum: true,
+      track: "drums",
+      eventIndex: -1,
+      instrument: d.instrument,
+    });
+  }
+
+  // Pista de bassline: linha de baixo dedicada no bus "bass" e canal dedicado.
+  for (const b of expanded.bassEvents ?? []) {
+    const def = getInstrumentDef(b.instrument);
+    const midi = opts.fitToInstrument ? fitToRange([b.note.pitch], def.range).notes[0] : b.note.pitch;
+    if (midi === undefined) continue;
+    const { time, duration } = swingTiming(b.blockBeat, b.startSec, b.durationSec, b.bpm);
+    out.push({
+      midi,
+      time,
+      duration,
+      velocity: b.note.velocity ?? 0.85,
+      channel: opts.bassChannelFor?.(b.blockId) ?? 3,
+      isBass: true,
+      track: "bass",
+      eventIndex: -1,
+      instrument: b.instrument,
     });
   }
 
@@ -257,7 +309,7 @@ function renderDrones(expanded: Expanded, opts: RenderOptions, out: NoteEvent[])
     const channel = opts.channelFor?.(first.blockId) ?? 1;
     for (let k = 0; k < edges.length - 1; k++) {
       const time = posSec(edges[k]);
-      out.push({ midi, time, duration: posSec(edges[k + 1]) - time, velocity: DRONE_VELOCITY, channel, isBass: false, eventIndex, instrument: first.instrument });
+      out.push({ midi, time, duration: posSec(edges[k + 1]) - time, velocity: DRONE_VELOCITY, channel, isBass: false, track: "chords", eventIndex, instrument: first.instrument });
     }
   }
 }

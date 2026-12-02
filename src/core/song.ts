@@ -1,7 +1,9 @@
 // Blocos e arranjo (DESIGN §3.8). `expandArrangement` desenrola repetições em
 // eventos com posição absoluta — consumido pelo áudio, pela régua e pelo export.
 
+import { basslineEndBeat, DEFAULT_BASS_INSTRUMENT, sliceBasslineForPass, type BassNote } from "./bassline";
 import { makeRest, type Chord } from "./chords";
+import { DEFAULT_DRUMS_INSTRUMENT, drumsEndBeat, sliceDrumsForPass, type DrumNote } from "./drums";
 import { DEFAULT_MELODY_INSTRUMENT, melodyEndBeat, sliceMelodyForPass, type MelodyNote } from "./melody";
 import { missingBeats, rampBpmAt, rampSeconds, secondsPerBeat, type Meter } from "./timeline";
 
@@ -22,6 +24,20 @@ export type Block = {
   melodyInstrument?: InstrumentId;
   /** Canal MIDI 1–16 da melodia neste bloco (override do global). */
   melodyMidiChannel?: number;
+  /** Bateria e percussão GM opcional do bloco (v0.3.0). */
+  drums?: DrumNote[];
+  /** Bateria da casa 2: substitui o último compasso da bateria na última repetição com ×2+. */
+  drumsEnding?: DrumNote[];
+  /** Kit de bateria próprio deste bloco (override do global). */
+  drumsInstrument?: InstrumentId;
+  /** Canal MIDI 1–16 da bateria neste bloco (padrão 10). */
+  drumsMidiChannel?: number;
+  /** Bassline monofônica opcional do bloco (v0.3.0). */
+  bassline?: BassNote[];
+  /** Bassline da casa 2: substitui o último compasso da bassline na última repetição com ×2+. */
+  basslineEnding?: BassNote[];
+  /** Canal MIDI 1–16 da bassline neste bloco (padrão 3). */
+  bassMidiChannel?: number;
   bpm?: number;
   meter?: Meter;
   pattern?: PlaybackPattern;
@@ -52,6 +68,10 @@ export type Song = {
   instrument: InstrumentId;
   /** Timbre global da pista de melodia (padrão: `epiano`). */
   melodyInstrument?: InstrumentId;
+  /** Kit global da pista de bateria (padrão: `drum-kit-studio`). */
+  drumsInstrument?: InstrumentId;
+  /** Timbre global da pista de bassline (padrão: `electric-bass-finger`). */
+  bassInstrument?: InstrumentId;
   pattern: PlaybackPattern;
   /** Escolhe a inversão de cada acorde com menor movimento em relação ao anterior (§5.1). */
   voiceLeading?: boolean;
@@ -107,6 +127,38 @@ export type TimedMelodyNote = {
   inEnding?: boolean;
 };
 
+export type TimedDrumNote = {
+  note: DrumNote;
+  blockId: string;
+  itemIndex: number;
+  repetition: number;
+  startBeat: number;
+  blockBeat: number;
+  beats: number;
+  startSec: number;
+  durationSec: number;
+  bpm: number;
+  meter: Meter;
+  instrument: InstrumentId;
+  inEnding?: boolean;
+};
+
+export type TimedBassNote = {
+  note: BassNote;
+  blockId: string;
+  itemIndex: number;
+  repetition: number;
+  startBeat: number;
+  blockBeat: number;
+  beats: number;
+  startSec: number;
+  durationSec: number;
+  bpm: number;
+  meter: Meter;
+  instrument: InstrumentId;
+  inEnding?: boolean;
+};
+
 export type Marker = {
   itemIndex: number;
   blockId: string;
@@ -126,6 +178,8 @@ export type TempoPoint = { startSec: number; bpm: number; meter: Meter; startBea
 export type Expanded = {
   events: TimedChord[];
   melodyEvents: TimedMelodyNote[];
+  drumEvents: TimedDrumNote[];
+  bassEvents: TimedBassNote[];
   markers: Marker[];
   tempoMap: TempoPoint[];
   totalSec: number;
@@ -135,7 +189,8 @@ export type Expanded = {
 export const BLOCK_COLORS = ["#6c8cff", "#ff8a5b", "#4fd1a5", "#e36bd6", "#f5c542", "#58c4e6", "#a98bff", "#ff6b81"];
 
 export const blockChordBeats = (b: Block) => b.chords.reduce((sum, c) => sum + c.duration, 0);
-export const blockBeats = (b: Block) => Math.max(blockChordBeats(b), melodyEndBeat(b.melody));
+export const blockBeats = (b: Block) =>
+  Math.max(blockChordBeats(b), melodyEndBeat(b.melody), drumsEndBeat(b.drums), basslineEndBeat(b.bassline));
 export const blockMeter = (song: Song, b: Block): Meter => b.meter ?? song.meter;
 export const blockBpm = (song: Song, b: Block) => b.bpm ?? song.bpm;
 
@@ -156,6 +211,8 @@ export function endingCut(block: Block, meter: Meter): number {
 type Acc = {
   events: TimedChord[];
   melodyEvents: TimedMelodyNote[];
+  drumEvents: TimedDrumNote[];
+  bassEvents: TimedBassNote[];
   markers: Marker[];
   tempoMap: TempoPoint[];
   sec: number;
@@ -163,11 +220,23 @@ type Acc = {
   bars: number;
 };
 
-const newAcc = (): Acc => ({ events: [], melodyEvents: [], markers: [], tempoMap: [], sec: 0, beatAbs: 0, bars: 0 });
+const newAcc = (): Acc => ({
+  events: [],
+  melodyEvents: [],
+  drumEvents: [],
+  bassEvents: [],
+  markers: [],
+  tempoMap: [],
+  sec: 0,
+  beatAbs: 0,
+  bars: 0,
+});
 
 const finish = (a: Acc): Expanded => ({
   events: a.events,
   melodyEvents: a.melodyEvents,
+  drumEvents: a.drumEvents,
+  bassEvents: a.bassEvents,
   markers: a.markers,
   tempoMap: a.tempoMap,
   totalSec: a.sec,
@@ -206,12 +275,16 @@ function appendBlock(a: Acc, song: Song, itemIndex: number, repeat: number, from
   const canEnding = !isRegion && repeat >= 2;
   const chordEnding = canEnding && block.ending?.length ? block.ending : undefined;
   const hasMelodyEnding = canEnding && block.melodyEnding !== undefined;
+  const hasDrumsEnding = canEnding && block.drumsEnding !== undefined;
+  const hasBassEnding = canEnding && block.basslineEnding !== undefined;
   const cut = endingCut(block, meter);
   const melodyInst = block.melodyInstrument ?? song.melodyInstrument ?? DEFAULT_MELODY_INSTRUMENT;
+  const drumsInst = block.drumsInstrument ?? song.drumsInstrument ?? DEFAULT_DRUMS_INSTRUMENT;
+  const bassInst = block.bassInstrument ?? song.bassInstrument ?? DEFAULT_BASS_INSTRUMENT;
 
   type Piece = { chord: Chord; chordIndex: number; blockBeat: number; beats: number; inEnding: boolean; isPadding?: boolean };
   for (let rep = 0; rep < repeat; rep++) {
-    const withEnding = (!!chordEnding || hasMelodyEnding) && rep === repeat - 1;
+    const withEnding = (!!chordEnding || hasMelodyEnding || hasDrumsEnding || hasBassEnding) && rep === repeat - 1;
     // Peças da passada: os acordes do bloco; na última passada com casa 2, o último compasso é trocado.
     const pieces: Piece[] = [];
     let pos = 0;
@@ -233,8 +306,8 @@ function appendBlock(a: Acc, song: Song, itemIndex: number, repeat: number, from
       chordsEnd = q;
     }
 
-    type MelItem = { note: MelodyNote; inEnding: boolean };
-    let passMelody: MelItem[] = [];
+    type NoteItem<N> = { note: N; inEnding: boolean };
+    let passMelody: NoteItem<MelodyNote>[] = [];
     if (isRegion) {
       if (regionStart < regionEnd) {
         passMelody = sliceMelodyForPass(block.melody ?? [], regionStart, regionEnd).map((note) => ({ note, inEnding: false }));
@@ -252,8 +325,49 @@ function appendBlock(a: Acc, song: Song, itemIndex: number, repeat: number, from
       passMelody = (block.melody ?? []).map((note) => ({ note, inEnding: false }));
     }
 
+    let passDrums: NoteItem<DrumNote>[] = [];
+    if (isRegion) {
+      if (regionStart < regionEnd) {
+        passDrums = sliceDrumsForPass(block.drums, regionStart, regionEnd).map((n) => ({
+          note: { ...n, start: n.start + regionStart },
+          inEnding: false,
+        }));
+      }
+    } else if (withEnding && hasDrumsEnding) {
+      const mainPart = sliceDrumsForPass(block.drums, 0, cut).map((note) => ({ note, inEnding: false }));
+      const endPart = (block.drumsEnding ?? []).map((n) => ({
+        note: { ...n, start: n.start + cut },
+        inEnding: true,
+      }));
+      passDrums = [...mainPart, ...endPart];
+    } else if (withEnding && chordEnding) {
+      passDrums = sliceDrumsForPass(block.drums, 0, chordsEnd).map((note) => ({ note, inEnding: false }));
+    } else {
+      passDrums = (block.drums ?? []).map((note) => ({ note, inEnding: false }));
+    }
+
+    let passBass: NoteItem<BassNote>[] = [];
+    if (isRegion) {
+      if (regionStart < regionEnd) {
+        passBass = sliceBasslineForPass(block.bassline, regionStart, regionEnd).map((note) => ({ note, inEnding: false }));
+      }
+    } else if (withEnding && hasBassEnding) {
+      const mainPart = sliceBasslineForPass(block.bassline, 0, cut).map((note) => ({ note, inEnding: false }));
+      const endPart = (block.basslineEnding ?? []).map((n) => ({
+        note: { ...n, start: n.start + cut },
+        inEnding: true,
+      }));
+      passBass = [...mainPart, ...endPart];
+    } else if (withEnding && chordEnding) {
+      passBass = sliceBasslineForPass(block.bassline, 0, chordsEnd).map((note) => ({ note, inEnding: false }));
+    } else {
+      passBass = (block.bassline ?? []).map((note) => ({ note, inEnding: false }));
+    }
+
     const melEnd = melodyEndBeat(passMelody.map((m) => m.note));
-    const passEnd = isRegion ? regionEnd : Math.max(chordsEnd, melEnd);
+    const drumsEnd = drumsEndBeat(passDrums.map((d) => d.note));
+    const bassEnd = basslineEndBeat(passBass.map((b) => b.note));
+    const passEnd = isRegion ? regionEnd : Math.max(chordsEnd, melEnd, drumsEnd, bassEnd);
 
     if (!isRegion && passEnd > chordsEnd + 1e-9) {
       pieces.push({
@@ -302,7 +416,7 @@ function appendBlock(a: Acc, song: Song, itemIndex: number, repeat: number, from
         pattern: block.pattern ?? song.pattern,
         instrument: block.instrument ?? song.instrument,
         ...(inEnding ? { inEnding: true } : {}),
-        ...(withEnding && hasMelodyEnding ? { melodyEndingFrom: cut } : {}),
+        ...(withEnding && (hasMelodyEnding || hasDrumsEnding || hasBassEnding) ? { melodyEndingFrom: cut } : {}),
         ...(isPadding ? { isPadding: true } : {}),
         ...(block.bassInstrument ? { bassInstrument: block.bassInstrument } : {}),
         ...(block.drone ? { drone: true } : {}),
@@ -312,25 +426,47 @@ function appendBlock(a: Acc, song: Song, itemIndex: number, repeat: number, from
       beatsDone += beats;
     }
 
-    for (const { note, inEnding } of passMelody) {
-      const nStart = passStartSec + secs(baseBeat, note.start);
-      const nDur = secs(note.start, note.start + note.duration);
-      a.melodyEvents.push({
-        note,
-        blockId: block.id,
-        itemIndex,
-        repetition: rep,
-        startBeat: passStartBeat + (note.start - baseBeat),
-        blockBeat: note.start,
-        beats: note.duration,
-        startSec: nStart,
-        durationSec: nDur,
-        bpm: target === undefined ? bpm : rampBpmAt(passTotal, bpm, target, note.start),
-        meter,
-        instrument: melodyInst,
-        ...(inEnding ? { inEnding: true } : {}),
-      });
-    }
+    const emitNotes = <N extends { start: number; duration: number }>(
+      out: {
+        note: N;
+        blockId: string;
+        itemIndex: number;
+        repetition: number;
+        startBeat: number;
+        blockBeat: number;
+        beats: number;
+        startSec: number;
+        durationSec: number;
+        bpm: number;
+        meter: Meter;
+        instrument: InstrumentId;
+        inEnding?: boolean;
+      }[],
+      items: readonly NoteItem<N>[],
+      instrument: InstrumentId,
+    ) => {
+      for (const { note, inEnding } of items) {
+        out.push({
+          note,
+          blockId: block.id,
+          itemIndex,
+          repetition: rep,
+          startBeat: passStartBeat + (note.start - baseBeat),
+          blockBeat: note.start,
+          beats: note.duration,
+          startSec: passStartSec + secs(baseBeat, note.start),
+          durationSec: secs(note.start, note.start + note.duration),
+          bpm: target === undefined ? bpm : rampBpmAt(passTotal, bpm, target, note.start),
+          meter,
+          instrument,
+          ...(inEnding ? { inEnding: true } : {}),
+        });
+      }
+    };
+
+    emitNotes(a.melodyEvents, passMelody, melodyInst);
+    emitNotes(a.drumEvents, passDrums, drumsInst);
+    emitNotes(a.bassEvents, passBass, bassInst);
 
     a.bars += beatsDone / meter[0];
   }

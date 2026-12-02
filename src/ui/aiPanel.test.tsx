@@ -15,6 +15,7 @@ vi.mock("../audio/engine", () => ({
   liveAllOff: vi.fn(),
 }));
 
+import { makeBassNote } from "../core/bassline";
 import { makeChord } from "../core/chords";
 import { selectBlock, useStore } from "../state/store";
 import { AIPanel } from "./AIPanel/AIPanel";
@@ -208,7 +209,8 @@ describe("AIPanel & integração com Header/TopBar/Store", () => {
     render(<AIPanel onClose={() => {}} fetchImpl={fetchMock} />);
     await waitFor(() => expect(screen.getByText(/Online · CUDA/i)).toBeTruthy());
 
-    await act(async () => fireEvent.click(screen.getByRole("radio", { name: /Harmonizar Melodia/i })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Só Harmonia" })));
+    await act(async () => fireEvent.click(screen.getByRole("checkbox", { name: "Bassline" })));
     await act(async () => fireEvent.click(screen.getByRole("button", { name: /Gerar com MIDI-GPT/i })));
 
     await waitFor(() => {
@@ -217,7 +219,7 @@ describe("AIPanel & integração com Header/TopBar/Store", () => {
         [9, "m"],
         [5, "maj"],
       ]);
-      expect(b.bassInstrument).toBe("contrabass-pizz");
+      expect(b.bassInstrument).toBe("electric-bass-finger");
     });
 
     // Um único undo restaura acordes vazios e remove bassInstrument
@@ -315,7 +317,7 @@ describe("AIPanel & integração com Header/TopBar/Store", () => {
     await waitFor(() => expect(screen.getByText(/Online · CUDA/i)).toBeTruthy());
 
     // 1. Gerar Melodia
-    await act(async () => fireEvent.click(screen.getByRole("radio", { name: /Gerar Melodia/i })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Só Melodia" })));
     await act(async () => fireEvent.click(screen.getByRole("button", { name: /Gerar com MIDI-GPT/i })));
     await waitFor(() => expect(lastEndpoint.endsWith("/generate")).toBe(true));
 
@@ -324,7 +326,8 @@ describe("AIPanel & integração com Header/TopBar/Store", () => {
     expect(selectBlock(useStore.getState())!.chords).toHaveLength(4);
 
     // 2. Inpainting de Compassos [2..3]
-    await act(async () => fireEvent.click(screen.getByRole("radio", { name: /Inpainting de Compassos/i })));
+    await act(async () => fireEvent.click(screen.getByRole("checkbox", { name: /Harmonia \/ Acordes/i })));
+    await act(async () => fireEvent.click(screen.getByRole("radio", { name: /Compassos específicos/i })));
     fireEvent.change(screen.getByLabelText("Compasso inicial"), { target: { value: "2" } });
     fireEvent.change(screen.getByLabelText("Compasso final"), { target: { value: "3" } });
 
@@ -665,5 +668,549 @@ describe("AIPanel & integração com Header/TopBar/Store", () => {
     await act(async () => fireEvent.click(screen.getByRole("button", { name: /Atualizar/i })));
     await waitFor(() => expect(screen.getByText(/Online · CPU/i)).toBeTruthy());
     expect((screen.getByLabelText("Modelo") as HTMLSelectElement).value).toBe("expressive_medium");
+  });
+
+  it("gera bateria (/generate target_tracks=['drums'] e offline Skill) aplicando patch.drums, ativando drumsVisible e com Undo em 1 passo", async () => {
+    act(() => {
+      useStore.getState().setDrumsVisible(false);
+    });
+
+    const drumsResult = {
+      success: true,
+      message: "Drums generated",
+      bpm: 90,
+      time_signature: [4, 4],
+      camelot_key: "8A",
+      tracks: [
+        {
+          role: "drums",
+          program: 0,
+          name: "Drums (AI)",
+          notes: [
+            { pitch: 36, start_tick: 0, end_tick: 240, velocity: 105 },
+            { pitch: 42, start_tick: 0, end_tick: 240, velocity: 85 },
+            { pitch: 38, start_tick: 960, end_tick: 1200, velocity: 100 },
+          ],
+          chord_symbols: [],
+        },
+      ],
+      theoretical_plan: null,
+      validation_report: {
+        is_valid: true,
+        scale_adherence: 1,
+        voice_leading_score: 1,
+        out_of_scale_bars: [],
+        warnings: [],
+      },
+      primer_midi_b64: null,
+      generation_time_sec: 0.42,
+      vram_used_mb: 90,
+      model_used: "expressive_medium",
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse(HEALTH_OK);
+      if (url.endsWith("/generate")) {
+        const body = JSON.parse(String(init?.body)) as { target_tracks: string[] };
+        expect(body.target_tracks).toEqual(["drums"]);
+        return jsonResponse(drumsResult);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const { unmount } = render(<AIPanel onClose={() => {}} fetchImpl={fetchMock} />);
+    await waitFor(() => expect(screen.getByText(/Online · CUDA/i)).toBeTruthy());
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Só Bateria" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Gerar com MIDI-GPT/i })));
+
+    await waitFor(() => {
+      const b = selectBlock(useStore.getState())!;
+      expect(b.drums?.length).toBe(3);
+      expect(b.drums?.map((n) => n.pitch)).toEqual([36, 42, 38]);
+    });
+    expect(useStore.getState().drumsVisible).toBe(true);
+    expect(screen.getByText(/3 hit\(s\) de bateria/i)).toBeTruthy();
+
+    // Undo em 1 passo restaura bateria vazia
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Desfazer/i })));
+    expect(selectBlock(useStore.getState())!.drums ?? []).toHaveLength(0);
+
+    unmount();
+
+    // Fluxo offline via Skill
+    act(() => {
+      useStore.getState().setDrumsVisible(false);
+    });
+    const offlineFetch = vi.fn<typeof fetch>().mockRejectedValue(new TypeError("ECONNREFUSED"));
+    render(<AIPanel onClose={() => {}} fetchImpl={offlineFetch} />);
+    await waitFor(() => expect(screen.getByText(/Servidor IA offline/i)).toBeTruthy());
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Só Bateria" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Gerar via Skill \(sem IA\)/i })));
+
+    const afterSkill = selectBlock(useStore.getState())!;
+    expect((afterSkill.drums ?? []).length).toBeGreaterThan(0);
+    expect(useStore.getState().drumsVisible).toBe(true);
+    expect(screen.getByText(/hit\(s\) de bateria/i)).toBeTruthy();
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Desfazer/i })));
+    expect(selectBlock(useStore.getState())!.drums ?? []).toHaveLength(0);
+  });
+
+  it("gera Bassline (/generate target_tracks=['bass']) e Bloco Completo aplicando bassTrack.notes em block.bassline e ativando basslineVisible", async () => {
+    act(() => {
+      useStore.getState().setBasslineVisible(false);
+      useStore.getState().setDrumsVisible(false);
+      useStore.getState().setBlockChords([makeChord(9, "m", 4), makeChord(5, "maj", 4)]);
+    });
+
+    const bassResponse = {
+      success: true,
+      message: "Bass generated",
+      bpm: 90,
+      time_signature: [4, 4],
+      camelot_key: "8A",
+      tracks: [
+        {
+          role: "bass",
+          program: 33,
+          name: "Bass (AI)",
+          notes: [
+            { pitch: 45, start_tick: 0, end_tick: 960, velocity: 92 },
+            { pitch: 41, start_tick: 1920, end_tick: 2880, velocity: 90 },
+          ],
+          chord_symbols: [],
+        },
+      ],
+      theoretical_plan: null,
+      validation_report: {
+        is_valid: true,
+        scale_adherence: 1,
+        voice_leading_score: 1,
+        out_of_scale_bars: [],
+        warnings: [],
+      },
+      primer_midi_b64: null,
+      generation_time_sec: 0.55,
+      vram_used_mb: 100,
+      model_used: "expressive_medium",
+    };
+
+    const fullResponse = {
+      ...bassResponse,
+      tracks: [
+        {
+          role: "chords",
+          program: 0,
+          name: "Chords (AI)",
+          notes: [
+            { pitch: 57, start_tick: 0, end_tick: 1920, velocity: 85 },
+            { pitch: 60, start_tick: 0, end_tick: 1920, velocity: 85 },
+            { pitch: 64, start_tick: 0, end_tick: 1920, velocity: 85 },
+          ],
+          chord_symbols: [{ symbol: "Am", root_pc: 9, quality: "minor", start_tick: 0, end_tick: 1920 }],
+        },
+        {
+          role: "melody",
+          program: 0,
+          name: "Melody (AI)",
+          notes: [{ pitch: 69, start_tick: 0, end_tick: 960, velocity: 95 }],
+          chord_symbols: [],
+        },
+        {
+          role: "drums",
+          program: 0,
+          name: "Drums (AI)",
+          notes: [{ pitch: 36, start_tick: 0, end_tick: 240, velocity: 100 }],
+          chord_symbols: [],
+        },
+        {
+          role: "bass",
+          program: 33,
+          name: "Bass (AI)",
+          notes: [
+            { pitch: 33, start_tick: 0, end_tick: 960, velocity: 90 },
+            { pitch: 36, start_tick: 960, end_tick: 1920, velocity: 88 },
+          ],
+          chord_symbols: [],
+        },
+      ],
+    };
+
+    const requestedTargets: string[][] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse(HEALTH_OK);
+      if (url.endsWith("/generate")) {
+        const body = JSON.parse(String(init?.body)) as { target_tracks: string[] };
+        requestedTargets.push(body.target_tracks);
+        if (body.target_tracks.length === 1 && body.target_tracks[0] === "bass") {
+          return jsonResponse(bassResponse);
+        }
+        return jsonResponse(fullResponse);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    render(<AIPanel onClose={() => {}} fetchImpl={fetchMock} />);
+    await waitFor(() => expect(screen.getByText(/Online · CUDA/i)).toBeTruthy());
+
+    // 1) Atalho Só Bassline
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Só Bassline" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Gerar com MIDI-GPT/i })));
+
+    await waitFor(() => {
+      const b = selectBlock(useStore.getState())!;
+      expect(b.bassline?.map((n) => n.pitch)).toEqual([45, 41]);
+    });
+    expect(requestedTargets[0]).toEqual(["bass"]);
+    expect(useStore.getState().basslineVisible).toBe(true);
+    expect(screen.getByText(/2 nota\(s\) de bassline/i)).toBeTruthy();
+
+    // 2) Atalho Todas também aplica bassTrack.notes em block.bassline e exibe no feedback
+    act(() => {
+      useStore.getState().setBasslineVisible(false);
+    });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Todas" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Gerar com MIDI-GPT/i })));
+
+    await waitFor(() => {
+      const b = selectBlock(useStore.getState())!;
+      expect(b.bassline?.map((n) => n.pitch)).toEqual([33, 36]);
+      expect(b.drums?.map((n) => n.pitch)).toEqual([36]);
+    });
+    expect(useStore.getState().basslineVisible).toBe(true);
+    expect(useStore.getState().drumsVisible).toBe(true);
+    expect(screen.getByText(/1 hit\(s\) de bateria, 2 nota\(s\) de bassline/i)).toBeTruthy();
+  });
+
+  it("isola cada uma das 4 faixas sem sobrescrever as demais e desabilita geração sem checkboxes marcados", async () => {
+    act(() => {
+      useStore.getState().setBlockChords([makeChord(9, "m", 4), makeChord(5, "maj", 4)]);
+      useStore.getState().upsertMelodyNote({ pitch: 69, start: 0, duration: 1, velocity: 0.8 });
+      useStore.getState().upsertBassNote(makeBassNote(33, 0, 2, 0.85));
+      useStore.getState().toggleDrumNote(36, 0, 0.25, 0.9);
+    });
+
+    const echoedAllTracks = [
+      {
+        role: "chords",
+        program: 0,
+        name: "Chords",
+        notes: [
+          { pitch: 60, start_tick: 0, end_tick: 1920, velocity: 85 },
+          { pitch: 64, start_tick: 0, end_tick: 1920, velocity: 85 },
+          { pitch: 67, start_tick: 0, end_tick: 1920, velocity: 85 },
+        ],
+        chord_symbols: [{ symbol: "C", root_pc: 0, quality: "major", start_tick: 0, end_tick: 1920 }],
+      },
+      {
+        role: "melody",
+        program: 0,
+        name: "Melody",
+        notes: [{ pitch: 76, start_tick: 0, end_tick: 480, velocity: 95 }],
+        chord_symbols: [],
+      },
+      {
+        role: "bass",
+        program: 33,
+        name: "Bass",
+        notes: [{ pitch: 41, start_tick: 0, end_tick: 960, velocity: 90 }],
+        chord_symbols: [],
+      },
+      {
+        role: "drums",
+        program: 128,
+        name: "Drums",
+        notes: [{ pitch: 38, start_tick: 960, end_tick: 1200, velocity: 100 }],
+        chord_symbols: [],
+      },
+    ];
+
+    const capturedRequests: { target_tracks: string[]; input_tracks: { role: string }[] }[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse(HEALTH_OK);
+      if (url.endsWith("/generate")) {
+        capturedRequests.push(
+          JSON.parse(String(init?.body)) as { target_tracks: string[]; input_tracks: { role: string }[] },
+        );
+        return jsonResponse({
+          success: true,
+          message: "ok",
+          bpm: 120,
+          time_signature: [4, 4],
+          camelot_key: "8A",
+          tracks: echoedAllTracks,
+          theoretical_plan: null,
+          validation_report: null,
+          primer_midi_b64: null,
+          generation_time_sec: 0.3,
+          vram_used_mb: 0,
+          model_used: "expressive_medium",
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    render(<AIPanel onClose={() => {}} fetchImpl={fetchMock} />);
+    await waitFor(() => expect(screen.getByText(/Online · CUDA/i)).toBeTruthy());
+
+    // Desmarcar todas as faixas mostra aviso e desabilita geração
+    for (const label of ["Harmonia / Acordes", "Melodia", "Bassline", "Bateria"]) {
+      await act(async () => fireEvent.click(screen.getByRole("checkbox", { name: label })));
+    }
+    expect(screen.getByText(/Selecione ao menos uma faixa/i)).toBeTruthy();
+    expect((screen.getByRole("button", { name: /Gerar com MIDI-GPT/i }) as HTMLButtonElement).disabled).toBe(true);
+
+    // 1. Só Bateria -> preserva chords, melody, bassline
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Só Bateria" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Gerar com MIDI-GPT/i })));
+    await waitFor(() => expect(selectBlock(useStore.getState())!.drums?.map((d) => d.pitch)).toEqual([38]));
+    expect(capturedRequests.at(-1)?.target_tracks).toEqual(["drums"]);
+    expect(capturedRequests.at(-1)?.input_tracks.map((t) => t.role)).toEqual(["chords", "melody", "bass"]);
+    expect(selectBlock(useStore.getState())!.chords.map((c) => c.root)).toEqual([9, 5]);
+    expect(selectBlock(useStore.getState())!.melody?.map((m) => m.pitch)).toEqual([69]);
+    expect(selectBlock(useStore.getState())!.bassline?.map((b) => b.pitch)).toEqual([33]);
+
+    // 2. Só Bassline -> preserva chords, melody, drums
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Só Bassline" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Gerar com MIDI-GPT/i })));
+    await waitFor(() => expect(selectBlock(useStore.getState())!.bassline?.map((b) => b.pitch)).toEqual([41]));
+    expect(capturedRequests.at(-1)?.target_tracks).toEqual(["bass"]);
+    expect(selectBlock(useStore.getState())!.chords.map((c) => c.root)).toEqual([9, 5]);
+    expect(selectBlock(useStore.getState())!.melody?.map((m) => m.pitch)).toEqual([69]);
+    expect(selectBlock(useStore.getState())!.drums?.map((d) => d.pitch)).toEqual([38]);
+
+    // 3. Só Melodia -> preserva chords, bassline, drums
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Só Melodia" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Gerar com MIDI-GPT/i })));
+    await waitFor(() => expect(selectBlock(useStore.getState())!.melody?.map((m) => m.pitch)).toEqual([76]));
+    expect(capturedRequests.at(-1)?.target_tracks).toEqual(["melody"]);
+    expect(selectBlock(useStore.getState())!.chords.map((c) => c.root)).toEqual([9, 5]);
+    expect(selectBlock(useStore.getState())!.bassline?.map((b) => b.pitch)).toEqual([41]);
+    expect(selectBlock(useStore.getState())!.drums?.map((d) => d.pitch)).toEqual([38]);
+
+    // 4. Só Harmonia -> preserva melody, bassline, drums
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Só Harmonia" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Gerar com MIDI-GPT/i })));
+    await waitFor(() => expect(selectBlock(useStore.getState())!.chords.map((c) => c.root)).toEqual([0]));
+    expect(capturedRequests.at(-1)?.target_tracks).toEqual(["chords"]);
+    expect(selectBlock(useStore.getState())!.melody?.map((m) => m.pitch)).toEqual([76]);
+    expect(selectBlock(useStore.getState())!.bassline?.map((b) => b.pitch)).toEqual([41]);
+    expect(selectBlock(useStore.getState())!.drums?.map((d) => d.pitch)).toEqual([38]);
+  });
+
+  it("envia combinação customizada (Bassline + Bateria), harmonic_strictness, top_p, auto_repair e per_track_density", async () => {
+    act(() => {
+      useStore.getState().setBlockChords([makeChord(9, "m", 4), makeChord(5, "maj", 4)]);
+      useStore.getState().upsertMelodyNote({ pitch: 69, start: 0, duration: 2 });
+    });
+
+    const capturedBodies: Record<string, unknown>[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse(HEALTH_OK);
+      if (url.endsWith("/generate")) {
+        capturedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return jsonResponse({
+          success: true,
+          message: "ok",
+          bpm: 120,
+          time_signature: [4, 4],
+          camelot_key: "8A",
+          tracks: [
+            {
+              role: "bass",
+              program: 33,
+              name: "Bass",
+              notes: [{ pitch: 45, start_tick: 0, end_tick: 960, velocity: 90 }],
+              chord_symbols: [],
+            },
+            {
+              role: "drums",
+              program: 128,
+              name: "Drums",
+              notes: [{ pitch: 36, start_tick: 0, end_tick: 240, velocity: 100 }],
+              chord_symbols: [],
+            },
+          ],
+          theoretical_plan: null,
+          validation_report: null,
+          primer_midi_b64: null,
+          generation_time_sec: 0.4,
+          vram_used_mb: 0,
+          model_used: "expressive_medium",
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    render(<AIPanel onClose={() => {}} fetchImpl={fetchMock} />);
+    await waitFor(() => expect(screen.getByText(/Online · CUDA/i)).toBeTruthy());
+
+    // Selecionar Bassline + Bateria
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Só Bassline" })));
+    await act(async () => fireEvent.click(screen.getByRole("checkbox", { name: "Bateria" })));
+
+    // Ajustar Rigor Harmônico e Auto-reparo
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Criativo" })));
+    await act(async () =>
+      fireEvent.click(screen.getByRole("checkbox", { name: /Auto-verificar e corrigir/i })),
+    );
+
+    // Abrir gaveta Avançado / Por Pista
+    await act(async () => fireEvent.click(screen.getByText("Avançado / Por Pista")));
+    await act(async () => fireEvent.click(screen.getByRole("checkbox", { name: /Usar densidade por pista/i })));
+    fireEvent.change(screen.getByLabelText("Densidade Bateria"), { target: { value: "9" } });
+    fireEvent.change(screen.getByLabelText("Top-P"), { target: { value: "0.86" } });
+    fireEvent.change(screen.getByLabelText("Candidatos (Best-of-N)"), { target: { value: "3" } });
+    fireEvent.change(screen.getByLabelText("Seed"), { target: { value: "777" } });
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Gerar com MIDI-GPT/i })));
+
+    await waitFor(() => expect(capturedBodies.length).toBe(1));
+    const lastBody = capturedBodies[0];
+    expect(lastBody.target_tracks).toEqual(["bass", "drums"]);
+    expect((lastBody.input_tracks as { role: string }[]).map((t) => t.role)).toEqual(["chords", "melody"]);
+    expect(lastBody.harmonic_strictness).toBe("creative");
+    expect(lastBody.auto_repair).toBe(false);
+    expect(lastBody.top_p).toBe(0.86);
+    expect(lastBody.num_candidates).toBe(3);
+    expect(lastBody.seed).toBe(777);
+    expect(lastBody.per_track_density).toMatchObject({ drums: 9 });
+  });
+
+  it("exibe warnings, failed_bars, metrics_by_role, repair_summary e executa Refazer compassos fracos + Nova variação + Ajustar notas à escala", async () => {
+    act(() => {
+      useStore.getState().setBlockChords([
+        makeChord(9, "m", 4),
+        makeChord(5, "maj", 4),
+        makeChord(0, "maj", 4),
+        makeChord(7, "maj", 4),
+      ]);
+      // Nota fora de Am (C#5 = 73) para testar snap à escala
+      useStore.getState().upsertMelodyNote({ pitch: 73, start: 0, duration: 2, velocity: 0.85 });
+    });
+
+    const capturedEndpoints: string[] = [];
+    const capturedPayloads: Record<string, unknown>[] = [];
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse(HEALTH_OK);
+      capturedEndpoints.push(url);
+      capturedPayloads.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+
+      if (url.endsWith("/generate")) {
+        return jsonResponse({
+          success: true,
+          message: "ok",
+          bpm: 120,
+          time_signature: [4, 4],
+          camelot_key: "8A",
+          tracks: [
+            {
+              role: "melody",
+              program: 0,
+              name: "Melody",
+              notes: [{ pitch: 73, start_tick: 1920, end_tick: 2880, velocity: 90 }],
+              chord_symbols: [],
+            },
+          ],
+          theoretical_plan: null,
+          validation_report: {
+            is_valid: false,
+            scale_adherence: 0.72,
+            voice_leading_score: 0.85,
+            overall_score: 0.78,
+            out_of_scale_bars: [1, 2],
+            failed_bars: [1, 2],
+            failed_roles: ["melody"],
+            warnings: ["Compasso 2 e 3 com notas fora da escala de Am."],
+            suggestions: ["Considere refazer os compassos 2–3 focando notas do acorde."],
+            repair_applied: true,
+            repair_summary: "Substituiu 1 nota dissonante na passagem",
+            candidates_evaluated: 2,
+            metrics_by_role: { melody: 0.78 },
+          },
+          primer_midi_b64: null,
+          generation_time_sec: 0.6,
+          vram_used_mb: 0,
+          model_used: "expressive_medium",
+        });
+      }
+      if (url.endsWith("/inpaint")) {
+        return jsonResponse({
+          success: true,
+          message: "inpainted",
+          bpm: 120,
+          time_signature: [4, 4],
+          camelot_key: "8A",
+          tracks: [
+            {
+              role: "melody",
+              program: 0,
+              name: "Melody",
+              notes: [{ pitch: 72, start_tick: 1920, end_tick: 2880, velocity: 90 }],
+              chord_symbols: [],
+            },
+          ],
+          theoretical_plan: null,
+          validation_report: {
+            is_valid: true,
+            scale_adherence: 1.0,
+            voice_leading_score: 0.94,
+            overall_score: 0.96,
+            out_of_scale_bars: [],
+            failed_bars: [],
+            failed_roles: [],
+            warnings: [],
+            suggestions: [],
+            metrics_by_role: { melody: 0.96 },
+          },
+          primer_midi_b64: null,
+          generation_time_sec: 0.35,
+          vram_used_mb: 0,
+          model_used: "expressive_medium",
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    render(<AIPanel onClose={() => {}} fetchImpl={fetchMock} />);
+    await waitFor(() => expect(screen.getByText(/Online · CUDA/i)).toBeTruthy());
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Só Melodia" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Gerar com MIDI-GPT/i })));
+
+    await waitFor(() => expect(screen.getByText(/Score: 78%/i)).toBeTruthy());
+    expect(screen.getByText(/Melodia: 78%/i)).toBeTruthy();
+    expect(screen.getByText(/Auto-reparo aplicado: Substituiu 1 nota dissonante/i)).toBeTruthy();
+    expect(screen.getByText(/Compasso 2 e 3 com notas fora da escala/i)).toBeTruthy();
+    expect(screen.getByText(/Considere refazer os compassos 2–3/i)).toBeTruthy();
+    expect(screen.getByText(/Compassos fracos:/i).textContent).toContain("2, 3");
+
+    // 1. Ajustar notas à escala (C#5 = 73 -> C5 = 72 ou D5 = 74 em Am)
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Ajustar notas à escala/i })));
+    const snappedPitch = selectBlock(useStore.getState())!.melody![0].pitch;
+    expect(snappedPitch).not.toBe(73);
+
+    // 2. Refazer compassos fracos -> chama /inpaint [start_bar: 1, end_bar: 3] em ["melody"]
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Refazer compassos fracos/i })));
+    await waitFor(() => expect(capturedEndpoints.at(-1)?.endsWith("/inpaint")).toBe(true));
+    expect(capturedPayloads.at(-1)?.inpaint_range).toEqual({
+      start_bar: 1,
+      end_bar: 3,
+      roles: ["melody"],
+    });
+    expect(screen.getByText(/Score: 96%/i)).toBeTruthy();
+
+    // 3. Nova variação -> envia novo seed não-nulo
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Nova variação/i })));
+    await waitFor(() => expect(capturedPayloads.length).toBeGreaterThanOrEqual(3));
+    expect(typeof capturedPayloads.at(-1)?.seed).toBe("number");
   });
 });

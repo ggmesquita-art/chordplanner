@@ -6,16 +6,19 @@ import "./toneContext";
 import * as Tone from "tone";
 import type { Expanded } from "../core/song";
 import { fitToRange } from "../core/voicing";
-import { getInstrumentDef } from "./instruments";
+import { getInstrumentDef, isDrumInstrument } from "./instruments";
 import { ensureInstrument, instrumentCacheKey, limiterInput, pinPlaying, pinPreview, releaseAllVoices, setTrackMix, trackEffectiveGain } from "./loaders";
-import { midiActive, midiChannel, midiMelodyChannel, midiMutesBrowser, noteOff, noteOn, panic, toMidiTime } from "./midi";
+import { midiActive, midiBassChannel, midiChannel, midiDrumsChannel, midiMelodyChannel, midiMutesBrowser, noteOff, noteOn, panic, toMidiTime } from "./midi";
 import type { PlayOptions } from "./engine";
-import { countIn, metronomeClicks, renderNotes, strike, strumFor, type PlaybackExtras } from "./render";
+import { countIn, metronomeClicks, renderNotes, strike, strumFor, type NoteEvent, type PlaybackExtras } from "./render";
 import { registerPlaybackClock, type TrackBus } from "./status";
 
 export { disposeInstrument, preload, setTrackMix } from "./loaders";
 
 const toNote = (midi: number) => Tone.Frequency(midi, "midi").toNote();
+
+const busForEvent = (n: NoteEvent): TrackBus =>
+  n.track ?? (n.isDrum ? "drums" : n.isMelody ? "melody" : "chords");
 
 const rawCtx = () => Tone.getContext().rawContext as unknown as AudioContext;
 
@@ -75,16 +78,24 @@ export async function previewNotes(midi: number[], instrumentId: string, opts: {
   await unlock();
   const def = getInstrumentDef(instrumentId);
   const track: TrackBus = opts.track ?? "chords";
+  const isDrum = track === "drums" || isDrumInstrument(instrumentId);
   const seconds = opts.seconds ?? 1.4;
   const now = Tone.now() + 0.02;
-  const arpeggiate = opts.arpeggio || def.polyphony === "mono";
+  const arpeggiate = !isDrum && (opts.arpeggio || def.polyphony === "mono");
   const step = opts.arpeggio ? 0.22 : 0.16;
 
   if (midiActive()) {
     const hits = arpeggiate
       ? midi.map((m, i) => ({ midi: m, time: now + i * step, duration: step * 1.6, velocity: 0.8 }))
-      : strike(midi, now, seconds, 0.8, strumFor(def), true, Math.random);
-    const channel = midiChannel();
+      : strike(midi, now, seconds, 0.8, isDrum ? 0 : strumFor(def), true, Math.random);
+    const channel =
+      track === "drums"
+        ? midiDrumsChannel()
+        : track === "bass"
+          ? midiBassChannel()
+          : track === "melody"
+            ? midiMelodyChannel()
+            : midiChannel();
     // Note-on e note-off saem na hora por timer (sem timestamp futuro), então o stop() ainda os recolhe.
     for (const h of hits) {
       later(h.time, 0, () => noteOn(channel, h.midi, h.velocity, toMidiTime(h.time, rawCtx())));
@@ -95,11 +106,11 @@ export async function previewNotes(midi: number[], instrumentId: string, opts: {
 
   const { voice } = ensureInstrument(instrumentId, track);
   pinPreview(instrumentCacheKey(instrumentId, track));
-  // Escalas tocam em sequência: não passam pelo ajuste de tessitura, que deduplicaria oitavas.
-  const notes = opts.arpeggio ? midi : fitToRange(midi, def.range).notes;
+  // Escalas e bateria não passam pelo ajuste de tessitura (escalas deduplicariam oitavas; bateria usa GM exato).
+  const notes = opts.arpeggio || isDrum ? midi : fitToRange(midi, def.range).notes;
   const hits = arpeggiate
     ? notes.map((m, i) => ({ midi: m, time: now + i * step, duration: step * 1.6, velocity: 0.8 }))
-    : strike(notes, now, seconds, 0.8, strumFor(def), true, Math.random);
+    : strike(notes, now, seconds, 0.8, isDrum ? 0 : strumFor(def), true, Math.random);
   for (const h of hits) {
     later(h.time, BROWSER_LEAD_S, () => void voice.triggerAttackRelease([toNote(h.midi)], h.duration, Math.max(h.time, Tone.now()), h.velocity));
   }
@@ -123,8 +134,8 @@ export async function play(expanded: Expanded, opts: PlayOptions) {
   stop();
   const transport = Tone.getTransport();
   const draw = Tone.getDraw();
-  const { events, melodyEvents, totalSec } = expanded;
-  if ((!events.length && !melodyEvents?.length) || totalSec <= 0) return;
+  const { events, melodyEvents, drumEvents, bassEvents, totalSec } = expanded;
+  if ((!events.length && !melodyEvents?.length && !drumEvents?.length && !bassEvents?.length) || totalSec <= 0) return;
   watchContext();
   currentOnEnd = opts.onEnd;
   if (opts.mixer) setTrackMix(opts.mixer);
@@ -162,9 +173,11 @@ export async function play(expanded: Expanded, opts: PlayOptions) {
       humanize: true,
       channelFor: opts.channelFor,
       melodyChannelFor: opts.melodyChannelFor,
+      drumsChannelFor: opts.drumsChannelFor,
+      bassChannelFor: opts.bassChannelFor,
       ...extra,
     })) {
-      const bus: TrackBus = n.isMelody ? "melody" : "chords";
+      const bus = busForEvent(n);
       transport.schedule((time) => {
         const g = trackEffectiveGain(bus);
         if (g <= 0) return;
@@ -177,9 +190,9 @@ export async function play(expanded: Expanded, opts: PlayOptions) {
   // Áudio do navegador. Os instrumentos da execução (por pista) ficam protegidos do descarte LRU.
   if (!midiMutesBrowser()) {
     const notes = renderNotes(expanded, { swing: opts.swing, fitToInstrument: true, humanize: true, ...extra });
-    pinPlaying(notes.map((n) => instrumentCacheKey(n.instrument, n.isMelody ? "melody" : "chords")));
+    pinPlaying(notes.map((n) => instrumentCacheKey(n.instrument, busForEvent(n))));
     for (const n of notes) {
-      const entry = ensureInstrument(n.instrument, n.isMelody ? "melody" : "chords");
+      const entry = ensureInstrument(n.instrument, busForEvent(n));
       const note = toNote(n.midi);
       transport.schedule((time) => void entry.voice.triggerAttackRelease([note], n.duration, time, n.velocity), offset + n.time);
     }
@@ -211,14 +224,23 @@ const live = new Map<number, { voice: ReturnType<typeof ensureInstrument>["voice
 export function liveNoteOn(note: number, velocity: number, instrumentId: string, opts: { track?: TrackBus; channel?: number } = {}) {
   liveNoteOff(note);
   const track: TrackBus = opts.track ?? "chords";
+  const isDrum = track === "drums" || isDrumInstrument(instrumentId);
   let midiOut: number | null = null;
   if (midiActive()) {
-    midiOut = opts.channel ?? (track === "melody" ? midiMelodyChannel() : midiChannel());
+    midiOut =
+      opts.channel ??
+      (track === "melody"
+        ? midiMelodyChannel()
+        : track === "drums"
+          ? midiDrumsChannel()
+          : track === "bass"
+            ? midiBassChannel()
+            : midiChannel());
     noteOn(midiOut, note, velocity);
   }
   let voice = null;
-  // Fora da tessitura do instrumento, transpõe por oitavas (como na reprodução).
-  const played = toNote(fitToRange([note], getInstrumentDef(instrumentId).range).notes[0] ?? note);
+  // Fora da tessitura do instrumento, transpõe por oitavas (exceto bateria GM).
+  const played = toNote(isDrum ? note : (fitToRange([note], getInstrumentDef(instrumentId).range).notes[0] ?? note));
   if (!midiMutesBrowser()) {
     voice = ensureInstrument(instrumentId, track).voice;
     pinPreview(instrumentCacheKey(instrumentId, track));

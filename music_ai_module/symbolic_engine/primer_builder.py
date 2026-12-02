@@ -31,11 +31,14 @@ logger = logging.getLogger(__name__)
 def _normalize_score(score: Score) -> Score:
     """
     Ensure every Bar has an accurate `beat_length` matching its time signature
-    (since `midigpt.Score.from_dict` defaults beat_length to 4.0) and every Note
-    has bar-relative `0 <= onset_ticks < bar_ticks`.
+    (since `midigpt.Score.from_dict` defaults beat_length to 4.0), drum tracks
+    use valid GM instrument 0 (avoiding midigpt warning on sentinel 128), and
+    every Note has bar-relative `0 <= onset_ticks < bar_ticks`.
     """
     resolution = max(1, int(score.resolution or 480))
     for track in score.tracks:
+        if getattr(track, "track_type", "melodic") == "drum" and int(track.instrument) > 127:
+            track.instrument = 0
         for bar in track.bars:
             ts_num = max(1, int(bar.ts_numerator or 4))
             ts_den = max(1, int(bar.ts_denominator or 4))
@@ -47,6 +50,57 @@ def _normalize_score(score: Score) -> Score:
                 note.onset_ticks = max(0, min(bar_ticks - 1, int(note.onset_ticks)))
                 note.duration_ticks = max(1, int(note.duration_ticks))
             bar.notes.sort(key=lambda n: (n.onset_ticks, n.pitch))
+    return score
+
+
+def _ensure_inpaint_target_tracks(
+    score: Score,
+    request: Optional[GenerationRequest],
+) -> Score:
+    """
+    When `inpaint_range` targets `drums` (or `bass`) and the primer score lacks
+    that track, append an empty track with matching bar structure so `MidiGPTWrapper.inpaint`
+    generates the requested role instead of falling back to other tracks.
+    """
+    if request is None or request.inpaint_range is None:
+        return score
+
+    roles = set(request.inpaint_range.roles)
+    ref_bars = score.tracks[0].bars if score.tracks else []
+    total_bars = max(len(ref_bars), sum(request.section_lengths) if request.section_lengths else 4)
+    ts_num = request.time_signature[0] if len(request.time_signature) >= 1 else 4
+    ts_den = request.time_signature[1] if len(request.time_signature) >= 2 else 4
+
+    def _make_bars() -> List[Bar]:
+        bars: List[Bar] = []
+        for idx in range(total_bars):
+            if idx < len(ref_bars):
+                rb = ref_bars[idx]
+                n, d = int(rb.ts_numerator or ts_num), int(rb.ts_denominator or ts_den)
+            else:
+                n, d = ts_num, ts_den
+            bars.append(
+                Bar(
+                    notes=[],
+                    ts_numerator=n,
+                    ts_denominator=d,
+                    beat_length=n * (4.0 / d),
+                    future=False,
+                )
+            )
+        return bars
+
+    if TrackRole.DRUMS in roles and not any(
+        getattr(t, "track_type", "melodic") == "drum" for t in score.tracks
+    ):
+        score.tracks.append(Track(bars=_make_bars(), instrument=0, track_type="drum"))
+
+    if TrackRole.BASS in roles and not any(
+        getattr(t, "track_type", "melodic") != "drum" and 32 <= int(t.instrument) <= 39
+        for t in score.tracks
+    ):
+        score.tracks.append(Track(bars=_make_bars(), instrument=33, track_type="melodic"))
+
     return score
 
 
@@ -119,7 +173,7 @@ class PrimerBuilder:
 
                 score_dict = json.loads(output_json_path.read_text(encoding="utf-8"))
                 score = Score.from_dict(score_dict)
-                return _normalize_score(score)
+                return _ensure_inpaint_target_tracks(_normalize_score(score), fallback_request)
             except Exception as exc:
                 if fallback_request is not None and plan is not None:
                     logger.warning(
@@ -223,7 +277,7 @@ class PrimerBuilder:
             score.tracks.append(
                 Track(
                     bars=bars,
-                    instrument=int(ti.program),
+                    instrument=0 if ti.role == TrackRole.DRUMS else int(ti.program),
                     track_type="drum" if ti.role == TrackRole.DRUMS else "melodic",
                 )
             )
@@ -298,7 +352,7 @@ class PrimerBuilder:
                 Track(bars=bass_bars, instrument=bass_instrument, track_type="melodic")
             )
 
-        return _normalize_score(score)
+        return _ensure_inpaint_target_tracks(_normalize_score(score), request)
 
     @staticmethod
     def save_primer_midi(score: Score, output_path: Union[str, Path]) -> Path:

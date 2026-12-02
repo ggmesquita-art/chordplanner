@@ -1,6 +1,8 @@
 import { Midi } from "@tonejs/midi";
 import { describe, expect, it, vi } from "vitest";
+import { makeBassNote } from "../core/bassline";
 import { makeChord, makeRest } from "../core/chords";
+import { makeDrumNote } from "../core/drums";
 import { makeMelodyNote } from "../core/melody";
 import { expandArrangement, expandRegion, makeBlock, makeSong } from "../core/song";
 import { songToMidi } from "../export/midi";
@@ -371,5 +373,28 @@ describe("export .mid: melodia, melodyEnding e N.C.", () => {
     const lyrics = midi.header.meta.filter((m) => m.type === "lyrics").map((m) => m.text);
     // Bloco "Só Melodia" usa padding sintético -> não emite lyric; os 2 respiros explícitos emitem "N.C."
     expect(lyrics).toEqual(["C", "N.C.", "C", "N.C."]);
+  });
+});
+
+describe("export .mid: bateria (canal 10) e bassline (canal 3)", () => {
+  it("gera trilha dedicada de Bateria no canal 10 (index 9, sem program melódico) e Baixo no canal 3 (index 2)", () => {
+    const song = makeSong();
+    song.bpm = 120;
+    const b = song.blocks[song.arrangement[0].blockId];
+    b.chords = [makeChord(0, "maj", 4), makeChord(7, "maj", 4)];
+    b.drums = [makeDrumNote(36, 0, 0.25, 0.95), makeDrumNote(42, 0.5, 0.25, 0.8), makeDrumNote(38, 1, 0.25, 0.9)];
+    b.bassline = [makeBassNote(36, 0, 2, 0.9), makeBassNote(43, 4, 2, 0.85)];
+
+    const midi = new Midi(songToMidi(song, { channel: 1, splitBass: false }));
+    const drumsTrack = midi.tracks.find((t) => t.name === "Bateria");
+    expect(drumsTrack).toBeDefined();
+    expect(drumsTrack!.channel).toBe(9); // canal MIDI 10 (0-based = 9)
+    expect(drumsTrack!.instrument.number).toBe(0);
+    expect(drumsTrack!.notes.map((n) => n.midi)).toEqual([36, 42, 38]);
+
+    const bassTrack = midi.tracks.find((t) => t.name === "Baixo");
+    expect(bassTrack).toBeDefined();
+    expect(bassTrack!.channel).toBe(2); // canal MIDI 3 (0-based = 2)
+    expect(bassTrack!.notes.map((n) => n.midi)).toEqual([36, 43]);
   });
 });

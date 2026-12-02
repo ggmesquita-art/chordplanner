@@ -19,6 +19,10 @@ export type MidiExportOptions = {
   channel: number;
   /** Canal global 1–16 para a pista de melodia (padrão: 2). */
   melodyChannel?: number;
+  /** Canal global 1–16 para a pista de bateria (padrão: 10). */
+  drumsChannel?: number;
+  /** Canal global 1–16 para a pista de bassline (padrão: 3). */
+  bassChannel?: number;
   /** Separa o baixo do voicing numa trilha própria. */
   splitBass: boolean;
   /** Tônica (pitch class) do bloco para o bordão (respeita a tonalidade própria do bloco); sem ela, o bloco não exporta bordão. */
@@ -84,12 +88,16 @@ export function songToMidi(song: Song, opts: MidiExportOptions): Uint8Array {
   midi.header.update();
 
   const melodyChannel = opts.melodyChannel ?? 2;
+  const drumsChannel = opts.drumsChannel ?? 10;
+  const bassChannel = opts.bassChannel ?? 3;
   const notes = renderNotes(expanded, {
     swing: song.swing,
     fitToInstrument: false,
     humanize: false,
     channelFor: (blockId) => song.blocks[blockId]?.midiChannel ?? opts.channel,
     melodyChannelFor: (blockId) => song.blocks[blockId]?.melodyMidiChannel ?? melodyChannel,
+    drumsChannelFor: (blockId) => song.blocks[blockId]?.drumsMidiChannel ?? drumsChannel,
+    bassChannelFor: (blockId) => song.blocks[blockId]?.bassMidiChannel ?? bassChannel,
     // A música manda: condução de vozes e re-ataque seguem o que está salvo nela.
     voiceLeading: song.voiceLeading,
     reattack: song.reattack,
@@ -97,7 +105,19 @@ export function songToMidi(song: Song, opts: MidiExportOptions): Uint8Array {
   });
 
   const tracks = new Map<string, ReturnType<Midi["addTrack"]>>();
-  const trackFor = (kind: "melody" | "bass" | "chords", channel: number, instrumentId?: string) => {
+  const trackFor = (kind: "melody" | "bass" | "drums" | "chords", channel: number, instrumentId?: string, refChannel?: number) => {
+    if (kind === "drums") {
+      const key = `d${channel}`;
+      let t = tracks.get(key);
+      if (!t) {
+        t = midi.addTrack();
+        t.name = `Bateria${channel !== drumsChannel ? ` (ch ${channel})` : ""}`;
+        t.channel = Math.max(0, Math.min(15, (channel || 10) - 1));
+        t.instrument.number = 0;
+        tracks.set(key, t);
+      }
+      return t;
+    }
     const program =
       kind === "bass"
         ? instrumentId
@@ -109,9 +129,9 @@ export function songToMidi(song: Song, opts: MidiExportOptions): Uint8Array {
     if (!t) {
       t = midi.addTrack();
       const base = kind === "melody" ? "Melodia" : kind === "bass" ? "Baixo" : "Acordes";
-      const refCh = kind === "melody" ? melodyChannel : opts.channel;
+      const refCh = refChannel ?? (kind === "melody" ? melodyChannel : kind === "bass" ? bassChannel : opts.channel);
       t.name = `${base}${channel !== refCh ? ` (ch ${channel})` : ""}`;
-      t.channel = channel - 1;
+      t.channel = Math.max(0, Math.min(15, channel - 1));
       t.instrument.number = program;
       tracks.set(key, t);
     }
@@ -119,13 +139,21 @@ export function songToMidi(song: Song, opts: MidiExportOptions): Uint8Array {
   };
 
   for (const n of notes) {
+    if (n.isDrum) {
+      trackFor("drums", n.channel, n.instrument).addNote({ midi: n.midi, time: n.time, duration: n.duration, velocity: n.velocity });
+      continue;
+    }
     if (n.isMelody) {
       trackFor("melody", n.channel, n.instrument).addNote({ midi: n.midi, time: n.time, duration: n.duration, velocity: n.velocity });
       continue;
     }
+    if (n.track === "bass") {
+      trackFor("bass", n.channel, n.instrument, bassChannel).addNote({ midi: n.midi, time: n.time, duration: n.duration, velocity: n.velocity });
+      continue;
+    }
     // Camada de baixo (`bassInstrument`): a trilha usa o program do instrumento do bloco.
     const layer = n.isBass && n.eventIndex >= 0 ? expanded.events[n.eventIndex]?.bassInstrument : undefined;
-    trackFor(opts.splitBass && n.isBass ? "bass" : "chords", n.channel, layer).addNote({
+    trackFor(opts.splitBass && n.isBass ? "bass" : "chords", n.channel, layer, opts.channel).addNote({
       midi: n.midi,
       time: n.time,
       duration: n.duration,

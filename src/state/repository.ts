@@ -5,7 +5,7 @@ import { DEFAULT_MIXER, type MixerState, type TrackMix } from "../audio/status";
 import type { AccidentalPref } from "../core/pitch";
 import type { Song } from "../core/song";
 import { GRIDS, type Grid } from "../core/timeline";
-import type { MidiSettings } from "../audio/midi";
+import { DEFAULT_MIDI, type MidiSettings } from "../audio/midi";
 import { SCALES } from "../core/scales";
 import { sanitizeContent } from "../export/json";
 import { CURRENT_VERSION, migrate } from "../export/migrate";
@@ -49,6 +49,18 @@ export type Session = {
   melodyCompact?: boolean;
   /** Ajusta automaticamente a melodia e acordes à área visível quando exceder a largura do painel. */
   timelineFit?: boolean;
+  /** Ordem das 5 pistas no Dock. */
+  trackOrder?: TrackLaneId[];
+  /** Mostrar a faixa de bateria no dock. */
+  drumsVisible?: boolean;
+  /** Mostrar a faixa de bassline no dock. */
+  basslineVisible?: boolean;
+  /** Grade de edição da bateria (padrão: 1/4 de tempo = 0.25). */
+  drumsGrid?: Grid;
+  /** Grade de edição da bassline (padrão: 1/2 tempo = 0.5). */
+  basslineGrid?: Grid;
+  /** Zoom horizontal compartilhado em px/tempo (32..128, padrão: 56). */
+  timelineZoom?: number;
   theme?: Theme;
   midi?: MidiSettings;
   song: Song;
@@ -125,17 +137,29 @@ const songVersion = (s: SavedSong) => (typeof s.version === "number" ? s.version
 
 const SCALE_IDS = new Set(SCALES.map((s) => s.id));
 const THEMES: Theme[] = ["auto", "light", "dark"];
+export type TrackLaneId = "arrangement" | "melody" | "chords" | "drums" | "bassline";
+export const DEFAULT_TRACK_ORDER: readonly TrackLaneId[] = ["arrangement", "melody", "chords", "drums", "bassline"];
+const TRACK_LANE_SET = new Set<TrackLaneId>(DEFAULT_TRACK_ORDER);
+
+export const TIMELINE_ZOOM_MIN = 32;
+export const TIMELINE_ZOOM_MAX = 128;
+export const DEFAULT_TIMELINE_ZOOM = 56;
+
 export type TopBarMode = "pinned" | "auto";
 export type DockMode = "full" | "compact";
 export type DockPanels = {
   arrangement: boolean;
   melody: boolean;
   progression: boolean;
+  drums: boolean;
+  bassline: boolean;
 };
 export const DEFAULT_DOCK_PANELS: DockPanels = {
   arrangement: true,
   melody: true,
   progression: true,
+  drums: true,
+  bassline: true,
 };
 const MODES: RestrictionMode[] = ["strict", "colorful", "free"];
 const ACCIDENTALS: AccidentalPref[] = ["auto", "sharp", "flat"];
@@ -158,6 +182,51 @@ function sanitizeMixer(raw: unknown): MixerState {
   return {
     chords: sanitizeTrackMix(r.chords, DEFAULT_MIXER.chords),
     melody: sanitizeTrackMix(r.melody, DEFAULT_MIXER.melody),
+    drums: sanitizeTrackMix(r.drums, DEFAULT_MIXER.drums),
+    bass: sanitizeTrackMix(r.bass, DEFAULT_MIXER.bass),
+  };
+}
+
+export function sanitizeTrackOrder(raw: unknown): TrackLaneId[] {
+  const out: TrackLaneId[] = [];
+  const seen = new Set<TrackLaneId>();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === "string" && TRACK_LANE_SET.has(item as TrackLaneId) && !seen.has(item as TrackLaneId)) {
+        const id = item as TrackLaneId;
+        seen.add(id);
+        out.push(id);
+      }
+    }
+  }
+  for (const id of DEFAULT_TRACK_ORDER) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+export function sanitizeTimelineZoom(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return DEFAULT_TIMELINE_ZOOM;
+  return Math.max(TIMELINE_ZOOM_MIN, Math.min(TIMELINE_ZOOM_MAX, raw));
+}
+
+function clampMidiChannel(v: unknown, fallback: number): number {
+  return typeof v === "number" && Number.isFinite(v) ? Math.max(1, Math.min(16, Math.round(v))) : fallback;
+}
+
+function sanitizeMidi(raw: unknown): MidiSettings | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const r = raw as Record<string, unknown>;
+  return {
+    ...DEFAULT_MIDI,
+    ...(raw as Partial<MidiSettings>),
+    channel: clampMidiChannel(r.channel, DEFAULT_MIDI.channel),
+    melodyChannel: clampMidiChannel(r.melodyChannel, DEFAULT_MIDI.melodyChannel),
+    drumsChannel: clampMidiChannel(r.drumsChannel, DEFAULT_MIDI.drumsChannel ?? 10),
+    bassChannel: clampMidiChannel(r.bassChannel, DEFAULT_MIDI.bassChannel ?? 3),
   };
 }
 
@@ -168,6 +237,8 @@ function sanitizeDockPanels(raw: unknown): DockPanels {
     arrangement: bool(r.arrangement, true),
     melody: bool(r.melody, true),
     progression: bool(r.progression, true),
+    drums: bool(r.drums, true),
+    bassline: bool(r.bassline, true),
   };
 }
 
@@ -206,8 +277,14 @@ export class LocalSongRepository implements SongRepository {
         dockPanels: sanitizeDockPanels(p.dockPanels),
         melodyCompact: bool(p.melodyCompact, false),
         timelineFit: bool(p.timelineFit, false),
+        trackOrder: sanitizeTrackOrder(p.trackOrder),
+        drumsVisible: bool(p.drumsVisible, true),
+        basslineVisible: bool(p.basslineVisible, true),
+        drumsGrid: GRIDS.find((g) => g === p.drumsGrid) ?? 0.25,
+        basslineGrid: GRIDS.find((g) => g === p.basslineGrid) ?? 0.5,
+        timelineZoom: sanitizeTimelineZoom(p.timelineZoom),
         theme: THEMES.find((t) => t === p.theme) ?? "auto",
-        midi: typeof p.midi === "object" && p.midi !== null ? (p.midi as MidiSettings) : undefined,
+        midi: sanitizeMidi(p.midi),
         songId: typeof p.songId === "string" ? p.songId : null,
         songName: typeof p.songName === "string" ? p.songName : undefined,
         savedHash: typeof p.savedHash === "string" || p.savedHash === null ? p.savedHash : undefined,

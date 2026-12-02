@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_MIXER } from "../audio/status";
 import { makeSong } from "../core/song";
 import { CURRENT_VERSION } from "../export/migrate";
-import { LocalSongRepository, type Session } from "./repository";
+import { DEFAULT_DOCK_PANELS, DEFAULT_TRACK_ORDER, LocalSongRepository, type Session } from "./repository";
 
 const session = (over: Partial<Session> = {}): Session => ({
   version: CURRENT_VERSION,
@@ -99,5 +100,99 @@ describe("versão do formato", () => {
     expect(repo.loadSong("b")?.version).toBe(CURRENT_VERSION);
     expect(repo.loadSong("c")).toBeNull();
     expect(repo.listSongs().map((m) => m.id)).toEqual(["b"]);
+  });
+});
+
+describe("retrocompatibilidade multitrack (Task 9)", () => {
+  beforeEach(() => localStorage.clear());
+
+  it("sanitiza trackOrder mantendo os 5 IDs únicos e completando faltantes", () => {
+    const repo = new LocalSongRepository();
+    localStorage.setItem(
+      "chordplanner:session",
+      JSON.stringify({ ...session(), trackOrder: ["bassline", "drums", "bassline", "invalido"] }),
+    );
+    const loaded = repo.loadSession()!;
+    expect(loaded.trackOrder).toEqual(["bassline", "drums", "arrangement", "melody", "chords"]);
+
+    localStorage.setItem("chordplanner:session", JSON.stringify(session()));
+    expect(repo.loadSession()!.trackOrder).toEqual([...DEFAULT_TRACK_ORDER]);
+  });
+
+  it("completa dockPanels antigos sem drums/bassline com true e preserva valores salvos", () => {
+    const repo = new LocalSongRepository();
+    localStorage.setItem(
+      "chordplanner:session",
+      JSON.stringify({ ...session(), dockPanels: { arrangement: false, melody: true, progression: false } }),
+    );
+    expect(repo.loadSession()!.dockPanels).toEqual({
+      arrangement: false,
+      melody: true,
+      progression: false,
+      drums: true,
+      bassline: true,
+    });
+
+    localStorage.setItem("chordplanner:session", JSON.stringify({ ...session(), dockPanels: null }));
+    expect(repo.loadSession()!.dockPanels).toEqual(DEFAULT_DOCK_PANELS);
+  });
+
+  it("clamp timelineZoom em [32, 128] e aplica fallback 56", () => {
+    const repo = new LocalSongRepository();
+    localStorage.setItem("chordplanner:session", JSON.stringify({ ...session(), timelineZoom: 10 }));
+    expect(repo.loadSession()!.timelineZoom).toBe(32);
+
+    localStorage.setItem("chordplanner:session", JSON.stringify({ ...session(), timelineZoom: 500 }));
+    expect(repo.loadSession()!.timelineZoom).toBe(128);
+
+    localStorage.setItem("chordplanner:session", JSON.stringify({ ...session(), timelineZoom: "abc" }));
+    expect(repo.loadSession()!.timelineZoom).toBe(56);
+  });
+
+  it("preserva os 4 buses do mixer e completa drums/bass em sessões antigas", () => {
+    const repo = new LocalSongRepository();
+    localStorage.setItem(
+      "chordplanner:session",
+      JSON.stringify({
+        ...session(),
+        mixer: { chords: { volume: 0.7, muted: true, solo: false }, melody: { volume: 1.2, muted: false, solo: true } },
+      }),
+    );
+    const loaded = repo.loadSession()!;
+    expect(loaded.mixer).toEqual({
+      chords: { volume: 0.7, muted: true, solo: false },
+      melody: { volume: 1.2, muted: false, solo: true },
+      drums: DEFAULT_MIXER.drums,
+      bass: DEFAULT_MIXER.bass,
+    });
+  });
+
+  it("completa e clampa midi.drumsChannel (10) e midi.bassChannel (3) + visibilidade/grades", () => {
+    const repo = new LocalSongRepository();
+    localStorage.setItem(
+      "chordplanner:session",
+      JSON.stringify({
+        ...session(),
+        midi: { enabled: true, outputId: null, channel: 1, melodyChannel: 2, latencyMs: 0, muteBrowser: true, inputEnabled: false, inputId: null, inputThru: true, inputRecord: false, inputRecordTarget: "chords" },
+      }),
+    );
+    const loaded = repo.loadSession()!;
+    expect(loaded.midi?.drumsChannel).toBe(10);
+    expect(loaded.midi?.bassChannel).toBe(3);
+    expect(loaded.drumsVisible).toBe(true);
+    expect(loaded.basslineVisible).toBe(true);
+    expect(loaded.drumsGrid).toBe(0.25);
+    expect(loaded.basslineGrid).toBe(0.5);
+
+    localStorage.setItem(
+      "chordplanner:session",
+      JSON.stringify({
+        ...session(),
+        midi: { ...loaded.midi, drumsChannel: 99, bassChannel: 0 },
+      }),
+    );
+    const clamped = repo.loadSession()!;
+    expect(clamped.midi?.drumsChannel).toBe(16);
+    expect(clamped.midi?.bassChannel).toBe(1);
   });
 });

@@ -243,12 +243,48 @@ def quantize_polyphony(polyphony: int) -> int:
     return max(0, min(9, int(polyphony) - 1))
 
 
-def quantize_duration(beats: float) -> int:
+def quantize_duration(beats: float, role: Optional[TrackRole] = None) -> int:
     """
-    Map note duration in beats to MIDI-GPT NoteDurationQuantile bin (0..5):
+    Map note duration in beats (or relative 0.1..1.0 scale when role is supplied)
+    to MIDI-GPT NoteDurationQuantile bin (0..5):
       0=32nd, 1=16th, 2=8th, 3=quarter, 4=half, 5=whole.
     """
     b = float(beats)
+    if role == TrackRole.PAD:
+        if b <= 0.25:
+            return 3
+        if b <= 0.95:
+            return 4
+        return 5
+    if role == TrackRole.CHORDS:
+        if b <= 0.15:
+            return 2
+        if b <= 0.45:
+            return 3
+        if b <= 0.85:
+            return 4
+        return 5
+    if role == TrackRole.BASS:
+        if b <= 0.20:
+            return 1
+        if b <= 0.45:
+            return 2
+        if b <= 0.85:
+            return 3
+        if b <= 1.50:
+            return 4
+        return 5
+    if role == TrackRole.MELODY:
+        if b <= 0.20:
+            return 1
+        if b <= 0.55:
+            return 2
+        if b <= 0.90:
+            return 3
+        if b <= 1.50:
+            return 4
+        return 5
+
     if b <= 0.125:
         return 0
     if b <= 0.25:
@@ -376,14 +412,39 @@ class ControlsMapper:
     ) -> Optional[Dict[str, Any]]:
         """
         Build `pitch_mask` control for melodic roles; returns None for DRUMS.
+        Supports three `harmonic_strictness` modes:
+          - `strict`: only `scale_pitches` + Gaussian register shape
+          - `balanced`: union of `scale_pitches` and chord tones from `plan.chord_progression_per_bar` + Gaussian shape
+          - `creative`: Gaussian register shape only (no pitch-class blocking)
         """
         if role == TrackRole.DRUMS:
             return None
-        pitch_classes = resolve_scale_pitch_classes(request, plan)
+
         lo, hi = ROLE_PITCH_RANGES.get(role, (48, 84))
+        mean = round((lo + hi) / 2.0, 2)
+        std = round(max(4.0, (hi - lo) / 3.0), 2)
+        shape: Dict[str, Any] = {"type": "normal", "mean": mean, "std": std}
+
+        strictness = getattr(request, "harmonic_strictness", "balanced")
+        if strictness == "creative":
+            return {"shape": shape}
+
+        pcs = set(resolve_scale_pitch_classes(request, plan))
+        if strictness == "balanced" and plan is not None and plan.chord_progression_per_bar:
+            from music_ai_module.symbolic_engine.llm_planner import parse_chord_symbol
+
+            for sym in plan.chord_progression_per_bar:
+                try:
+                    root_pc, intervals, bass_pc = parse_chord_symbol(sym)
+                    pcs.add(int(bass_pc) % 12)
+                    for iv in intervals:
+                        pcs.add((int(root_pc) + int(iv)) % 12)
+                except Exception:
+                    continue
+
         return {
-            "pitch_classes": pitch_classes,
-            "shape": {"type": "uniform", "min": lo, "max": hi},
+            "pitch_classes": sorted(pcs),
+            "shape": shape,
         }
 
     def build_rhythm_mask(
@@ -400,9 +461,42 @@ class ControlsMapper:
             return None
         if plan is not None and "swing" in plan.groove_style.lower():
             return {"grid": {"unit": "eighth_triplet", "strength": 0.6}}
-        if role in (TrackRole.CHORDS, TrackRole.PAD):
-            return {"grid": {"unit": "eighth", "strength": 0.7}}
+        if role == TrackRole.PAD:
+            return {"grid": {"unit": "half", "strength": 0.5}}
+        if role == TrackRole.CHORDS:
+            return {"grid": {"unit": "quarter", "strength": 0.6}}
         return {"grid": {"unit": "sixteenth", "strength": 0.7}}
+
+    @staticmethod
+    def _resolve_role_density(request: GenerationRequest, role: TrackRole) -> int:
+        if request.per_track_density:
+            if role in request.per_track_density:
+                return int(request.per_track_density[role])
+        return int(request.density.get(role.value, 5))
+
+    @staticmethod
+    def _bar_pitch_class_set_target(
+        role: TrackRole,
+        bar_idx: int,
+        raw_density: int,
+        plan: Optional[TheoreticalPlan] = None,
+    ) -> int:
+        if role in (TrackRole.CHORDS, TrackRole.PAD):
+            if plan is not None and plan.chord_progression_per_bar:
+                from music_ai_module.symbolic_engine.llm_planner import parse_chord_symbol
+
+                sym = plan.chord_progression_per_bar[bar_idx % len(plan.chord_progression_per_bar)]
+                try:
+                    root_pc, intervals, bass_pc = parse_chord_symbol(sym)
+                    pcs = {(int(root_pc) + int(iv)) % 12 for iv in intervals} | {int(bass_pc) % 12}
+                    return max(3, min(5, len(pcs)))
+                except Exception:
+                    pass
+            return 4 if role == TrackRole.PAD else 3
+        if role == TrackRole.BASS:
+            return max(1, min(3, 1 + (raw_density // 4)))
+        # MELODY
+        return max(3, min(6, 3 + (raw_density // 3)))
 
     def build_track_attributes(
         self,
@@ -423,9 +517,12 @@ class ControlsMapper:
 
         role_key = role.value
         is_drum = role == TrackRole.DRUMS
-        density_val = quantize_density(request.density.get(role_key, 5))
-        poly_target = quantize_polyphony(request.polyphony.get(role_key, 1 if role in (TrackRole.BASS, TrackRole.MELODY) else 4))
-        dur_bin = quantize_duration(request.note_duration.get(role_key, 0.5))
+        raw_density = self._resolve_role_density(request, role)
+        density_val = quantize_density(raw_density)
+        poly_target = quantize_polyphony(
+            request.polyphony.get(role_key, 1 if role in (TrackRole.BASS, TrackRole.MELODY) else 4)
+        )
+        dur_bin = quantize_duration(request.note_duration.get(role_key, 0.5), role=role)
 
         tonic_pc, scale_id = resolve_tonic_and_scale(request, plan)
         ks_idx = resolve_key_signature_index(tonic_pc, scale_id)
@@ -440,32 +537,74 @@ class ControlsMapper:
             min_poly = 0
             max_poly = poly_target
 
-        # Candidate attribute values
-        candidates: Dict[str, int] = {}
-        if is_drum:
-            candidates["note_density"] = density_val
-            candidates["bar_note_density"] = density_val
+        if role in (TrackRole.CHORDS, TrackRole.PAD):
+            min_dur = max(2, dur_bin - 1)
+            max_dur = min(5, max(4, dur_bin + 1))
+        elif role == TrackRole.BASS:
+            min_dur = max(1, dur_bin - 1)
+            max_dur = min(4, dur_bin + 1)
         else:
-            candidates["key_signature"] = ks_idx
-            candidates["min_polyphony"] = min_poly
-            candidates["max_polyphony"] = max_poly
-            candidates["bar_min_polyphony"] = min_poly
-            candidates["bar_max_polyphony"] = max_poly
-            candidates["min_note_duration"] = max(0, dur_bin - 1)
-            candidates["max_note_duration"] = min(5, max(dur_bin, dur_bin + 1))
+            min_dur = max(0, dur_bin - 1)
+            max_dur = min(4, dur_bin + 1)
+
+        if role in (TrackRole.CHORDS, TrackRole.PAD):
+            silence_target = 0
+        elif role in (TrackRole.BASS, TrackRole.DRUMS):
+            silence_target = 1 if raw_density <= 5 else 0
+        else:
+            silence_target = 2 if raw_density <= 4 else 1
+
+        nomml_target = 12 if request.use_microtiming else 2
+
+        # Candidate track-level attribute values
+        track_candidates: Dict[str, int] = {
+            "silence_proportion": silence_target,
+            "nomml": nomml_target,
+        }
+        if is_drum:
+            track_candidates["note_density"] = density_val
+        else:
+            lo, hi = ROLE_PITCH_RANGES.get(role, (48, 84))
+            track_candidates["key_signature"] = ks_idx
+            track_candidates["pitch_range"] = max(0, min(127, hi - lo))
+            track_candidates["min_polyphony"] = min_poly
+            track_candidates["max_polyphony"] = max_poly
+            track_candidates["min_note_duration"] = min_dur
+            track_candidates["max_note_duration"] = max_dur
 
         if analyzer is None:
-            # Default fallback matching expressive_medium schema when no analyzer is provided
+            # Fallback schema matching KNOWN_MODEL_SPECS when no live analyzer is attached
+            is_yellow = request.model_name.startswith("yellow_")
+            is_expressive = request.model_name == "expressive_medium"
+            if is_yellow:
+                if is_drum:
+                    track_attrs["note_density"] = density_val
+                else:
+                    track_attrs["min_polyphony"] = min_poly
+                    track_attrs["max_polyphony"] = max_poly
+                    track_attrs["min_note_duration"] = min_dur
+                    track_attrs["max_note_duration"] = max_dur
+                return track_attrs, bar_attrs
+
+            track_attrs["silence_proportion"] = silence_target
+            if is_expressive:
+                track_attrs["nomml"] = nomml_target
             if is_drum:
                 for b in bars_to_generate:
                     bar_attrs[int(b)] = {"bar_note_density": density_val}
             else:
+                lo, hi = ROLE_PITCH_RANGES.get(role, (48, 84))
                 track_attrs["key_signature"] = ks_idx
-                track_attrs["max_note_duration"] = candidates["max_note_duration"]
+                track_attrs["pitch_range"] = max(0, min(127, hi - lo))
+                track_attrs["min_note_duration"] = min_dur
+                track_attrs["max_note_duration"] = max_dur
                 for b in bars_to_generate:
                     bar_attrs[int(b)] = {
                         "bar_min_polyphony": min_poly,
                         "bar_max_polyphony": max_poly,
+                        "pitch_class_set": self._bar_pitch_class_set_target(
+                            role, int(b), raw_density, plan
+                        ),
                     }
             return track_attrs, bar_attrs
 
@@ -473,22 +612,44 @@ class ControlsMapper:
         levels = analyzer.attribute_levels()
         track_types = analyzer.attribute_track_types()
 
-        for attr_name, raw_val in candidates.items():
+        def _accepts_attr(attr_name: str, expected_level: str) -> bool:
             if attr_name not in sizes:
-                continue
+                return False
+            if levels.get(attr_name, "track") != expected_level:
+                return False
             req_tt = track_types.get(attr_name, "both")
             if is_drum and req_tt == "melodic":
-                continue
+                return False
             if not is_drum and req_tt == "drum":
+                return False
+            return True
+
+        for attr_name, raw_val in track_candidates.items():
+            if not _accepts_attr(attr_name, "track"):
                 continue
             sz = int(sizes[attr_name])
-            clamped = max(0, min(sz - 1, int(raw_val)))
-            lvl = levels.get(attr_name, "track")
-            if lvl == "bar":
-                for b in bars_to_generate:
-                    bar_attrs.setdefault(int(b), {})[attr_name] = clamped
+            track_attrs[attr_name] = max(0, min(sz - 1, int(raw_val)))
+
+        for b in bars_to_generate:
+            b_int = int(b)
+            per_bar_candidates: Dict[str, int] = {}
+            if is_drum:
+                per_bar_candidates["bar_note_density"] = density_val
             else:
-                track_attrs[attr_name] = clamped
+                per_bar_candidates["bar_min_polyphony"] = min_poly
+                per_bar_candidates["bar_max_polyphony"] = max_poly
+                per_bar_candidates["pitch_class_set"] = self._bar_pitch_class_set_target(
+                    role, b_int, raw_density, plan
+                )
+
+            filtered_bar: Dict[str, int] = {}
+            for attr_name, raw_val in per_bar_candidates.items():
+                if not _accepts_attr(attr_name, "bar"):
+                    continue
+                sz = int(sizes[attr_name])
+                filtered_bar[attr_name] = max(0, min(sz - 1, int(raw_val)))
+            if filtered_bar:
+                bar_attrs[b_int] = filtered_bar
 
         return track_attrs, bar_attrs
 
@@ -502,6 +663,7 @@ class ControlsMapper:
         *,
         autoregressive: bool = False,
         analyzer: Any = None,
+        remix: Optional[Dict[str, Any]] = None,
     ) -> TrackPrompt:
         """
         Create a `midigpt.inference.config.TrackPrompt` for one track.
@@ -515,9 +677,13 @@ class ControlsMapper:
         if pitch_mask is not None:
             controls["pitch_mask"] = pitch_mask
 
-        rhythm_mask = self.build_rhythm_mask(role, request, plan)
-        if rhythm_mask is not None:
-            controls["rhythm_mask"] = rhythm_mask
+        if remix is not None:
+            # midigpt requires remix and rhythm_mask to be mutually exclusive
+            controls["remix"] = dict(remix)
+        else:
+            rhythm_mask = self.build_rhythm_mask(role, request, plan)
+            if rhythm_mask is not None:
+                controls["rhythm_mask"] = rhythm_mask
 
         track_attrs, bar_attrs = self.build_track_attributes(
             role=role,
@@ -548,11 +714,14 @@ class ControlsMapper:
         encoder_config: Any = None,
         analyzer: Any = None,
         autoregressive_tracks: Optional[set[int]] = None,
+        remix_tracks: Optional[Dict[int, Dict[str, Any]]] = None,
+        is_infill_or_remix: bool = True,
     ) -> MidigptRequest:
         """
         Assemble a complete `midigpt.inference.config.GenerationRequest` for all tracks in a Score.
         """
         ar_set = autoregressive_tracks or set()
+        remix_map = remix_tracks or {}
         track_prompts: List[TrackPrompt] = []
         for idx, role in enumerate(track_roles):
             target_bars = bars_per_track.get(idx, [])
@@ -564,19 +733,34 @@ class ControlsMapper:
                 plan=plan,
                 autoregressive=(idx in ar_set),
                 analyzer=analyzer,
+                remix=remix_map.get(idx),
             )
             track_prompts.append(tp)
 
         nb_map = _extract_num_bars_map(encoder_config, request.model_name)
         model_dim = choose_model_dim(total_bars, nb_map, request.model_name)
 
+        top_k = int(getattr(request, "top_k", 0))
+        top_p = float(getattr(request, "top_p", 0.92))
+        num_candidates = int(getattr(request, "num_candidates", 1))
+        has_infill_or_remix = is_infill_or_remix or any(
+            not tp.autoregressive and bool(tp.bars) for tp in track_prompts
+        )
+        # midigpt requires mask_k < top_k whenever top_k > 0
+        mask_k = 1 if (has_infill_or_remix and (top_k == 0 or top_k > 1)) else 0
+
         inf_cfg = InferenceConfig(
             temperature=float(request.temperature),
             seed=int(request.seed) if request.seed is not None else -1,
             model_dim=model_dim,
             bars_per_step=0,  # auto: full model_dim window for infill
-            tracks_per_step=1,  # keep per-track pitch_mask isolated cleanly
+            tracks_per_step=1,  # keep per-track pitch_mask and remix isolated cleanly
             max_attempts=3,
+            top_p=top_p,
+            top_k=top_k,
+            temperature_escalation=1.15,
+            mask_k=mask_k,
+            num_candidates=num_candidates,
         )
 
         piece_controls = self.build_piece_controls(

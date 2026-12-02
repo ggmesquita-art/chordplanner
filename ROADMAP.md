@@ -1,119 +1,89 @@
-# ChordPlanner — Roadmap de Implementação: Módulo Neuro-Simbólico (MIDI-GPT + Music-Composition Skill)
+# ChordPlanner — Roadmap de Implementação (`ROADMAP.md`)
 
-> Baseado em [`CHORDPLANNER_UPGRADE.md`](CHORDPLANNER_UPGRADE.md), [`DESIGN.md`](DESIGN.md) e [`ROADMAP_FINAL.md`](ROADMAP_FINAL.md).
-> Integra a **Skill `music-composition`** (planejamento teórico determinístico, harmonia funcional, *voice-leading* e forma) com o motor generativo **Metacreation/MIDI-GPT** (`midigpt` v0.4.2 + checkpoints locais em `~/.cache/huggingface/hub/models--Metacreation--MIDI-GPT`) e a interface existente do **ChordPlanner** (Roda de Acordes / Camelot, Piano Roll de Melodia, Blocos e Arranjo).
+> Baseado em [`PLAN.md`](PLAN.md), [`CHORDPLANNER_UPGRADE.md`](CHORDPLANNER_UPGRADE.md), [`DESIGN.md`](DESIGN.md) e [`ROADMAP_FINAL.md`](ROADMAP_FINAL.md).
+> Combina o **Módulo Neuro-Simbólico** (`music-composition` Skill + `Metacreation/MIDI-GPT` v0.4.2) com o **Estúdio Multitrack Sincronizado** (Arranjo, Melodia, Acordes/Harmonia, Bateria GM e Bassline).
 
 ---
 
-## 1. Visão Geral da Arquitetura Neuro-Simbólica
+## 1. Visão Geral da Arquitetura Multitrack + Neuro-Simbólica
 
 ```mermaid
 graph TB
-    subgraph ChordPlanner_App [🎹 Aplicação Principal ChordPlanner (React 19 + TS + Zustand)]
-        UI[Interface: Roda de Acordes / Camelot, Piano Roll, Painel IA]
-        Store[Estado Musical: Blocos, Acordes, Melodia, BPM, Compasso, Tônica/Escala]
-        BridgeTS[Cliente IA TypeScript: Exportador de Bloco & Importador Polifônico/Monofônico]
+    subgraph ChordPlanner_App [🎹 ChordPlanner (React 19 + TS + Zustand + Tone.js/smplr)]
+        Dock[Dock Multitrack Reordenável + Scroll/Zoom Locked]
+        Lanes[5 Pistas: Arranjo · Melodia · Acordes · Bateria GM · Bassline]
+        Store[Store + Sessão: Block chords/melody/drums/bassline + trackOrder + timelineZoom]
+        Audio[Motor de Áudio 4-Bus: chords · melody · drums GM Synth/Kit · bass]
+        BridgeTS[Ponte IA TS: Camelot · client.ts · skillFallback.ts]
     end
 
     subgraph Music_AI_Module [🧠 Módulo Python `music_ai_module` (FastAPI + CLI)]
         Orchestrator[MusicAIOrchestrator]
-
-        subgraph Symbolic_Engine [📐 Motor Simbólico (Skill `music-composition` + `music21`)]
-            SkillLoader[SkillLoader: `.agents/skills/music-composition`]
-            Planner[LLMPlanner + Planejador Teórico Determinístico]
-            PrimerBuilder[PrimerBuilder: Gera Primer MIDI / `midigpt.Score` com Harmonia & Guia]
-            Validator[Validator: Análise de Escala, Acordes e Condução de Vozes]
-        end
-
-        subgraph Generative_Engine [🤖 Motor Generativo (`midigpt` 0.4.2 + HF Cache Local)]
-            ModelManager[ModelManager: Lazy Load `expressive_medium` / `prism_medium` / `yellow_medium`]
-            ControlsMapper[ControlsMapper: `pitch_mask`, `rhythm_mask`, Densidade, Polifonia, Velocity, Microtiming]
-            MidiGPTWrapper[MidiGPTWrapper: `accompany`, `inpaint`, `generate`]
-        end
-
-        subgraph IO_Bridge [🔄 Bridge I/O (`app_exporter` & `app_importer`)]
-            Exporter[AppExporter: `GenerationRequest` → Contexto Teórico + Primer Score]
-            Importer[AppImporter: `Score` Gerado → Notas Piano Roll + Cifras Extraídas]
-        end
+        Symbolic[Motor Simbólico: SkillLoader · LLMPlanner · PrimerBuilder · Validator]
+        Generative[Motor Generativo: MIDI-GPT 0.4.2 + ControlsMapper]
+        IO[Bridge I/O: AppExporter & AppImporter]
     end
 
-    UI -->|1. Parâmetros + Acordes/Melodia do Bloco| BridgeTS
-    BridgeTS -->|2. HTTP POST /generate ou CLI JSON| Orchestrator
-    Orchestrator -->|3. Contexto Musical| Symbolic_Engine
-    Symbolic_Engine -->|4. Plano Teórico + Primer MIDI| Generative_Engine
-    Generative_Engine -->|5. MIDI Multitrack Humanizado| Validator
-    Validator -->|6. Score Validado| Importer
-    Importer -->|7. `GenerationResult` (Tracks + Cifras)| BridgeTS
-    BridgeTS -->|8. Commit Atômico (com Undo/Redo)| Store
+    Dock --> Lanes
+    Lanes <--> Store
+    Store --> Audio
+    Store <--> BridgeTS
+    BridgeTS <--> Orchestrator
+    Orchestrator --> Symbolic --> Generative --> IO --> BridgeTS
 ```
 
-### Descobertas Técnicas do Ambiente Local
-1. **Checkpoints `Metacreation/MIDI-GPT` disponíveis no cache local do Hugging Face** (`C:\Users\Administrator\.cache\huggingface\hub\models--Metacreation--MIDI-GPT\snapshots\9a21a3976ce4fbd78e607171c679d7b85f8b8625`):
-   - `expressive_medium-final.safetensors` (janelas de 4, 8, 12, 16 compassos; contexto de 4096 tokens; suporte nativo a *infill*, armadura de clave, densidade por compasso, polifonia min/max, duração de notas, *pitch class set*, gênero, *velocity* e *microtiming* comutáveis).
-   - `prism_medium-final.safetensors` (4, 8, 12, 16 compassos; 4096 tokens; controle de atributos).
-   - `yellow_medium-final.safetensors` e `yellow_small-final.safetensors` (4, 8 compassos; 2048 tokens).
-   - `yellow_encoder.json`.
-2. **Biblioteca oficial `midigpt` (v0.4.2 no PyPI)**:
-   - Fornece `midigpt.Score`, `Track`, `Bar`, `Note`, `InferenceEngine`, `GenerationRequest`, `InferenceConfig` e `TrackPrompt`.
-   - Suporta máscaras estritas e suaves de altura (`pitch_mask` com `scale`, `root`, `pitch_classes` e `shape`), máscaras rítmicas (`rhythm_mask`), `remix`, atributos por compasso (`bar_attributes`, `bar_controls`) e controles globais (`velocity`, `microtiming`, `genre`).
-3. **Skill `music-composition` instalada no repositório**:
-   - Localizada em `.agents/skills/music-composition` (com `SKILL.md`, `references/` e `assets/`).
+---
+
+## 2. Histórico Concluído — Módulo Neuro-Simbólico Base (v0.2.0 – v0.2.2)
+
+- [x] **Fase 1 — Ambiente Python, Configuração e Contrato de Dados (`music_ai_module/`)**
+  - `config.py`, `schemas.py` (Pydantic v2 estrito, `CamelotKey`, `TrackRole` com `melody/chords/bass/drums/pad`), cache HF local (`Metacreation/MIDI-GPT`).
+- [x] **Fase 2 — Motor Simbólico (`music_ai_module/symbolic_engine/`)**
+  - `skill_loader.py`, `llm_planner.py`, `primer_builder.py`, `validator.py`.
+- [x] **Fase 3 — Motor Generativo MIDI-GPT e Bridge I/O (`generative_engine/`, `io_bridge/`)**
+  - `model_manager.py`, `controls_mapper.py`, `midi_gpt_wrapper.py`, `app_exporter.py`, `app_importer.py`.
+- [x] **Fase 4 — Orquestrador Python, CLI, Servidor FastAPI e Testes (`music_ai_module/`)**
+  - `orchestrator.py`, `cli.py`, `server.py`, `tests/test_pipeline.py`, `README.md`.
+- [x] **Fase 5 — Integração Frontend/Desktop Inicial (`src/core/camelot.ts`, `src/ai/`, `src/ui/AIPanel/`, `electron/`)**
+  - Roda Camelot, cliente HTTP, modo Offline Skill para acordes/melodia, `AIPanel` e auto-start no Electron.
 
 ---
 
-## 2. Fases de Implementação
+## 3. Fases Atuais — Estúdio Multitrack: Bateria, Bassline, Scroll/Zoom Locked e Reordenação (v0.3.0)
 
-### Fase 1 — Ambiente Python, Configuração e Contrato de Dados (`music_ai_module/`)
-- **Objetivo:** Estruturar o pacote isolado `music_ai_module`, instalar `midigpt` e `music21`, mapear o cache local do Hugging Face e definir todos os schemas Pydantic v2 sem uso de `Any`.
-- **Entregáveis:**
-  - `music_ai_module/__init__.py`
-  - `music_ai_module/pyproject.toml` e `music_ai_module/requirements.txt`
-  - `music_ai_module/.gitignore`
-  - `music_ai_module/config.py` (resolução automática do cache HF `models--Metacreation--MIDI-GPT` e da skill em `.agents/skills/music-composition` ou `./music-composition`)
-  - `music_ai_module/schemas.py` (`CamelotKey`, `TrackRole`, `NoteEvent`, `ChordSymbolEvent`, `TrackInput`, `GenerationRequest`, `GeneratedTrack`, `TheoreticalPlan`, `ValidationReport`, `GenerationResult` + conversores Camelot ↔ `(tonic_pc, scale_id)`)
+### Fase 6 — Core de Dados & Persistência (`src/core/drums.ts`, `src/core/bassline.ts`, `src/core/song.ts`, `src/export/`)
+- **Objetivo:** Estender o modelo musical de `Block`, `Song` e `Expanded` com suporte de primeira classe a `drums` (GM `35–81`) e `bassline` (`24–64`), incluindo Casa 2 (`drumsEnding`, `basslineEnding`), duração unificada (`blockBeats`) e serialização/migração `v2 → v3` sem quebra.
+- **Entregáveis:** `src/core/drums.ts`, `src/core/bassline.ts`, atualização de `src/core/song.ts`, `src/export/json.ts`, `src/export/migrate.ts` e testes unitários.
 
-### Fase 2 — Motor Simbólico: Skill `music-composition`, Planejador Teórico, Primer e Validador (`music_ai_module/symbolic_engine/`)
-- **Objetivo:** Implementar a "mente teórica" que lê a base de conhecimento `music-composition`, planeja a harmonia funcional, o *voice-leading* (Drop-2, Shell, condução suave) e a linha de baixo, gera o Primer MIDI determinístico e valida o resultado pós-geração.
-- **Entregáveis:**
-  - `music_ai_module/symbolic_engine/__init__.py`
-  - `music_ai_module/symbolic_engine/skill_loader.py` (carregamento modular de `SKILL.md`, `references/harmony/`, `references/melody/`, `references/form/`, `references/rhythm-groove/`, `assets/progressions-catalog.md`, `assets/jazz-voicings.md`, `assets/modes-cheatsheet.md`)
-  - `music_ai_module/symbolic_engine/llm_planner.py` (integração LLM assíncrona via OpenAI API quando configurada + motor determinístico local completo baseado nas regras da skill para operação 100% offline sem chave de API)
-  - `music_ai_module/symbolic_engine/primer_builder.py` (execução segura em subprocesso/construção determinística de `midigpt.Score` e arquivo `.mid` com acordes, baixo funcional e melodia guia)
-  - `music_ai_module/symbolic_engine/validator.py` (validação harmônica e melódica pós-geração com `music21`/análise de classes de altura, aderência à escala e detecção de compassos com desvios para *inpainting*)
+### Fase 7 — Motor de Áudio 4-Bus, Kit de Bateria GM Híbrido, Baixos e Exportação MIDI
+- **Objetivo:** Habilitar reprodução imediata offline de bateria (kick, snare, clap, hi-hats com choke, toms, crash, ride, percussões) e baixos dedicados com mixer independente de 4 canais (`chords`, `melody`, `drums`, `bass`), roteamento dry para graves/percussão e exportação MIDI multitrack (canal 10 bateria, canal 3 baixo).
+- **Entregáveis:** `src/audio/drumSynth.ts`, atualização de `src/audio/status.ts`, `src/audio/instruments.ts`, `src/audio/loaders.ts`, `src/audio/render.ts`, `src/audio/player.ts`, `src/audio/midi.ts`, `src/audio/engine.ts`, `src/export/midi.ts`, `src/core/notation.ts`.
 
-### Fase 3 — Motor Generativo MIDI-GPT e Bridge I/O (`music_ai_module/generative_engine/` e `music_ai_module/io_bridge/`)
-- **Objetivo:** Integrar o `InferenceEngine` real do `midigpt` com os checkpoints locais (`expressive_medium`, `prism_medium`, `yellow_medium`, `yellow_small`), mapear todos os controles expressivos e construir a ponte de exportação/importação com extração de cifras.
-- **Entregáveis:**
-  - `music_ai_module/generative_engine/__init__.py`
-  - `music_ai_module/generative_engine/model_manager.py` (Singleton, lazy load a partir do cache local HF sem exigir download se já presente, warmup de KV cache, relatório de VRAM/CPU e status de autenticação)
-  - `music_ai_module/generative_engine/controls_mapper.py` (mapeamento de `density`, `polyphony`, `note_duration`, `use_velocity`, `use_microtiming`, `genre`, `pitch_mask` da escala/tônica e `bar_controls` por acorde para `TrackPrompt` e `InferenceConfig`)
-  - `music_ai_module/generative_engine/midi_gpt_wrapper.py` (métodos `.accompany()`, `.inpaint()` e `.generate()` sobre `InferenceEngine.session(score, request).run()`)
-  - `music_ai_module/io_bridge/__init__.py`
-  - `music_ai_module/io_bridge/app_exporter.py` (conversão de `GenerationRequest` → contexto da skill e `midigpt.Score` alinhado por compasso e ticks `PPQ=480`)
-  - `music_ai_module/io_bridge/app_importer.py` (conversão do `Score` gerado → `List[GeneratedTrack]` com notas para o Piano Roll e extração automática de `chord_symbols` por compasso/tempo via `music21` e análise de pitch-class)
+### Fase 8 — Estado Global, Sessão e Conectividade IA (MIDI-GPT + Offline Skill)
+- **Objetivo:**
+  1. Expor ações de edição/mixagem/reordenação (`trackOrder`, `moveTrack`, `timelineZoom`) e `applyAIGeneration` completo (incluindo `drums` e `bassline` no mesmo passo de Undo/Redo) em `src/state/store.ts` e `src/state/repository.ts`.
+  2. Conectar efetivamente `bassTrack.notes` e `drumsTrack.notes` retornados pelo **MIDI-GPT** em `src/core/camelot.ts` e `src/ai/client.ts` (corrigindo a ausência da bassline gerada e adicionando geração real de bateria).
+  3. Implementar geradores determinísticos de bateria GM e bassline por gênero em `src/ai/skillFallback.ts`.
 
-### Fase 4 — Orquestrador Python, CLI, Servidor FastAPI, Testes e Documentação (`music_ai_module/`)
-- **Objetivo:** Unificar o pipeline em `MusicAIOrchestrator`, expor as interfaces CLI (`stdin`/`stdout`) e HTTP (`FastAPI` em `127.0.0.1:8765`), documentar o módulo e validar com suíte de testes automatizados (`pytest`).
-- **Entregáveis:**
-  - `music_ai_module/orchestrator.py`
-  - `music_ai_module/cli.py`
-  - `music_ai_module/server.py` (`GET /health`, `POST /generate`, `POST /inpaint`, `POST /plan` com CORS habilitado)
-  - `music_ai_module/tests/fixtures/sample_request.json`
-  - `music_ai_module/tests/test_pipeline.py` (testes unitários e de integração de ponta a ponta usando o checkpoint local do `MIDI-GPT`)
-  - `music_ai_module/README.md`
+### Fase 9 — UI das Pistas (`DrumsTrack`, `BasslineTrack`), Scroll/Zoom Locked Universal, Reordenação (▲/▼) e `AIPanel`
+- **Objetivo:**
+  1. Criar `src/ui/Drums/DrumsTrack.tsx` (Drum Roll GM com peças, presets de groove, preview sonoro, mixagem e edição) e `src/ui/Bassline/BasslineTrack.tsx` (Piano Roll grave conectado à bassline da IA com coloração harmônica e edição).
+  2. Refatorar `src/ui/Layout/Dock.tsx` e as pistas (`Arrangement`, `MelodyTrack`, `Progression`, `DrumsTrack`, `BasslineTrack`) para suportar:
+     - Ordem padrão `Arranjo → Melodia → Acordes/Harmonia → Bateria → Bassline` modificável para cima/baixo (`▲`/`▼`).
+     - **Scroll horizontal e zoom 100% locked** em todas as pistas (incluindo `Ctrl+Wheel`, `timelineFit` e agulha de playhead sincronizada).
+  3. Atualizar `src/ui/AIPanel/AIPanel.tsx` (modos Bateria e Bassline + checkboxes por faixa em Bloco Completo e Inpainting) e `src/ui/Transport/MidiPanel.tsx`.
 
-### Fase 5 — Integração Frontend/Desktop no ChordPlanner (`src/core/camelot.ts`, `src/ai/`, `src/ui/AIPanel/`, `electron/`)
-- **Objetivo:** Conectar o ChordPlanner ao `music_ai_module` para permitir gerar acompanhamentos harmônicos (acordes para a Roda/Progressão), melodias expressivas (para o Piano Roll) e *inpainting* de compassos diretamente na interface, mantendo Desfazer/Refazer (`Ctrl+Z`).
-- **Entregáveis:**
-  - `src/core/camelot.ts` e `src/core/camelot.test.ts` (mapeamento bidirecional Roda Camelot `1A..12A / 1B..12B` ↔ `(tonic, scaleId)`, conversão de cifras e notas geradas pela IA em `Chord[]` e `MelodyNote[]` do ChordPlanner)
-  - `src/ai/client.ts` e `src/ai/client.test.ts` (cliente HTTP tipado para `music_ai_module`, serialização do `Block` atual → `GenerationRequest` e aplicação de `GenerationResult` no bloco)
-  - `src/state/store.ts` (ação `applyAIGeneration` com suporte atômico a Undo/Redo para importar acordes e/ou melodia gerados no bloco atual)
-  - `src/ui/AIPanel/AIPanel.tsx` e `src/ui/aiPanel.test.tsx` (modal/gaveta de geração neuro-simbólica com código Camelot, seletor de estilo/gênero, controles de densidade/polifonia/duração/temperatura/velocity/microtiming, modos *Harmonizar Melodia*, *Gerar Melodia*, *Bloco Completo* e *Inpainting de Compassos*)
-  - Integração do botão **✨ IA Musical** no `Header.tsx` / `TopBar.tsx` e permissão de conexão localhost em `electron/main.js`
+### Fase 10 — Exportação Completa (Partitura/MIDI/Desktop), Testes Ponta a Ponta, Revisão de Diff e Grafo
+- **Objetivo:**
+  1. Exportar `bassline` explícita na pauta/clave de Fá em MusicXML/ABC (`notation.ts`, `musicxml.ts`, `abc.ts`), repassar canais MIDI de bateria/baixo em `ExportMenu`, adicionar atalhos de zoom global (`Ctrl++`/`Ctrl+-`/`Ctrl+0`) e garantir compatibilidade desktop/Electron.
+  2. Cobrir todas as novas interações (ordem padrão das 5 pistas, reordenação `▲`/`▼`, scroll/zoom locked, bateria e bassline via MIDI-GPT/Skill) com testes automatizados (`vitest`, `pytest`), submeter o diff completo ao agente `revisor` (**Neon**) e validar todos os quality gates (`oxlint`, `tsc -b && vite build`, `vitest run`, `pytest`).
 
 ---
 
-## 3. Critérios de Pronto e Verificação Final
-1. **Testes Python (`music_ai_module`)**: `pytest music_ai_module/tests/ -v` passando 100%, incluindo teste real de inferência com o checkpoint local `Metacreation/MIDI-GPT` e teste do CLI via `stdin`/`stdout`.
-2. **Testes TypeScript/React (`ChordPlanner`)**: `npm test` (`vitest run`), `npm run lint` (`oxlint`) e `npm run build` (`tsc -b && vite build`) passando sem erros.
-3. **Grafo de Conhecimento**: `graphify update .` executado após as modificações para manter `graphify-out/` atualizado.
+## 4. Critérios de Pronto (Definition of Done)
+
+1. `npm run lint` (`oxlint`) — 0 erros e 0 warnings.
+2. `npm run build` (`tsc -b && vite build`) — exit code 0.
+3. `npm test` (`vitest run`) — 100% dos testes passando (incluindo novos testes de bateria, bassline, conversão IA, scroll/zoom locked e reordenação).
+4. `pytest music_ai_module/tests/ -v` — 100% passando (quando o backend Python for tocado).
+5. Revisão final por agente `revisor` (Pro) sem bugs ou regressões pendentes.

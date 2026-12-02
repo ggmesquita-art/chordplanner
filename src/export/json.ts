@@ -2,7 +2,26 @@
 // (arquivo, link, localStorage). Módulo puro: sem React nem DOM.
 
 import { hasInstrument } from "../audio/instruments";
+import { isSf2InstrumentId } from "../audio/sf2Store";
+import {
+  BASS_MAX_DURATION,
+  BASS_MAX_PITCH,
+  BASS_MIN_DURATION,
+  BASS_MIN_PITCH,
+  newBassNoteId,
+  normalizeBassMonophonic,
+  type BassNote,
+} from "../core/bassline";
 import { makeRest, newChordId, QUALITIES, type Chord, type QualityId, type VoicingId } from "../core/chords";
+import {
+  DRUM_MAX_DURATION,
+  DRUM_MAX_PITCH,
+  DRUM_MIN_DURATION,
+  DRUM_MIN_PITCH,
+  newDrumNoteId,
+  normalizeDrums,
+  type DrumNote,
+} from "../core/drums";
 import {
   MELODY_MAX_DURATION,
   MELODY_MAX_MIDI,
@@ -35,6 +54,7 @@ const MAX_ID = 64;
 const MAX_ITEMS = 256;
 const MAX_CHORDS = 256;
 const MAX_MELODY_NOTES = 1024;
+const MAX_DRUM_NOTES = 2048;
 const MAX_MELODY_START = 4096;
 const MAX_MODIFIERS = 12;
 const MIN_DURATION = 0.25;
@@ -58,7 +78,8 @@ function meterOf(v: unknown): Meter | undefined {
 }
 
 const patternOf = (v: unknown): PlaybackPattern | undefined => PATTERNS.find((p) => p === v);
-const instrumentOf = (v: unknown): string | undefined => (typeof v === "string" && hasInstrument(v) ? v : undefined);
+const instrumentOf = (v: unknown): string | undefined =>
+  typeof v === "string" && (hasInstrument(v) || isSf2InstrumentId(v)) ? v : undefined;
 
 function modifierOf(v: unknown): Modifier | null {
   if (!isObj(v)) return null;
@@ -105,32 +126,63 @@ function chordOf(v: unknown, used: Set<string>): Chord | null {
   return chord;
 }
 
-function melodyNoteOf(v: unknown, used: Set<string>): MelodyNote | null {
+type TimedNoteShape = { id: string; pitch: number; start: number; duration: number; velocity?: number };
+
+function timedNoteOf<T extends TimedNoteShape>(
+  v: unknown,
+  used: Set<string>,
+  minPitch: number,
+  maxPitch: number,
+  minDur: number,
+  maxDur: number,
+  genId: () => string,
+): T | null {
   if (!isObj(v)) return null;
-  if (!isInt(v.pitch, MELODY_MIN_MIDI, MELODY_MAX_MIDI)) return null;
+  if (!isInt(v.pitch, minPitch, maxPitch)) return null;
   if (typeof v.start !== "number" || !Number.isFinite(v.start) || v.start < 0 || v.start > MAX_MELODY_START) return null;
   if (typeof v.duration !== "number" || !Number.isFinite(v.duration) || v.duration <= 0) return null;
-  let id = isId(v.id) && !used.has(v.id) ? v.id : newMelodyNoteId();
-  while (used.has(id)) id = newMelodyNoteId();
+  let id = isId(v.id) && !used.has(v.id) ? v.id : genId();
+  while (used.has(id)) id = genId();
   used.add(id);
-  const note: MelodyNote = {
+  const note: TimedNoteShape = {
     id,
     pitch: v.pitch,
     start: v.start,
-    duration: Math.max(MELODY_MIN_DURATION, Math.min(MELODY_MAX_DURATION, v.duration)),
+    duration: Math.max(minDur, Math.min(maxDur, v.duration)),
   };
   if (typeof v.velocity === "number" && Number.isFinite(v.velocity)) {
     note.velocity = Math.max(0.05, Math.min(1, v.velocity));
   }
-  return note;
+  return note as T;
 }
 
 function melodyOf(arr: unknown[], used: Set<string>): MelodyNote[] {
   const parsed = arr
     .slice(0, MAX_MELODY_NOTES)
-    .map((n) => melodyNoteOf(n, used))
+    .map((n) => timedNoteOf<MelodyNote>(n, used, MELODY_MIN_MIDI, MELODY_MAX_MIDI, MELODY_MIN_DURATION, MELODY_MAX_DURATION, newMelodyNoteId))
     .filter((n): n is MelodyNote => n !== null);
   return parsed.length ? normalizeMonophonic(parsed) : [];
+}
+
+function drumsOf(arr: unknown[], used: Set<string>): DrumNote[] {
+  const parsed = arr
+    .slice(0, MAX_DRUM_NOTES)
+    .map((n) => timedNoteOf<DrumNote>(n, used, DRUM_MIN_PITCH, DRUM_MAX_PITCH, DRUM_MIN_DURATION, DRUM_MAX_DURATION, newDrumNoteId))
+    .filter((n): n is DrumNote => n !== null);
+  return parsed.length ? normalizeDrums(parsed) : [];
+}
+
+function basslineOf(arr: unknown[], used: Set<string>): BassNote[] {
+  const parsed = arr
+    .slice(0, MAX_MELODY_NOTES)
+    .map((n) => timedNoteOf<BassNote>(n, used, BASS_MIN_PITCH, BASS_MAX_PITCH, BASS_MIN_DURATION, BASS_MAX_DURATION, newBassNoteId))
+    .filter((n): n is BassNote => n !== null);
+  return parsed.length ? normalizeBassMonophonic(parsed) : [];
+}
+
+function midiChannelOf(v: unknown): number | undefined {
+  if (typeof v !== "number" || !Number.isFinite(v)) return undefined;
+  return Math.max(1, Math.min(16, Math.round(v)));
 }
 
 function blockOf(key: string, v: unknown, colorIndex: number, used: Set<string>): Block | null {
@@ -155,9 +207,33 @@ function blockOf(key: string, v: unknown, colorIndex: number, used: Set<string>)
   }
   const melodyInstrument = instrumentOf(v.melodyInstrument);
   if (melodyInstrument) block.melodyInstrument = melodyInstrument;
-  if (typeof v.melodyMidiChannel === "number" && Number.isFinite(v.melodyMidiChannel)) {
-    block.melodyMidiChannel = Math.max(1, Math.min(16, Math.round(v.melodyMidiChannel)));
+  const melodyMidiChannel = midiChannelOf(v.melodyMidiChannel);
+  if (melodyMidiChannel !== undefined) block.melodyMidiChannel = melodyMidiChannel;
+
+  if (Array.isArray(v.drums)) {
+    const drums = drumsOf(v.drums, used);
+    if (drums.length) block.drums = drums;
   }
+  if (Array.isArray(v.drumsEnding)) {
+    const drumsEnding = drumsOf(v.drumsEnding, used);
+    if (drumsEnding.length) block.drumsEnding = drumsEnding;
+  }
+  const drumsInstrument = instrumentOf(v.drumsInstrument);
+  if (drumsInstrument) block.drumsInstrument = drumsInstrument;
+  const drumsMidiChannel = midiChannelOf(v.drumsMidiChannel);
+  if (drumsMidiChannel !== undefined) block.drumsMidiChannel = drumsMidiChannel;
+
+  if (Array.isArray(v.bassline)) {
+    const bassline = basslineOf(v.bassline, used);
+    if (bassline.length) block.bassline = bassline;
+  }
+  if (Array.isArray(v.basslineEnding)) {
+    const basslineEnding = basslineOf(v.basslineEnding, used);
+    if (basslineEnding.length) block.basslineEnding = basslineEnding;
+  }
+  const bassMidiChannel = midiChannelOf(v.bassMidiChannel);
+  if (bassMidiChannel !== undefined) block.bassMidiChannel = bassMidiChannel;
+
   const bpm = bpmOf(v.bpm);
   if (bpm !== undefined) block.bpm = bpm;
   const meter = meterOf(v.meter);
@@ -166,7 +242,8 @@ function blockOf(key: string, v: unknown, colorIndex: number, used: Set<string>)
   if (pattern) block.pattern = pattern;
   const instrument = instrumentOf(v.instrument);
   if (instrument) block.instrument = instrument;
-  if (typeof v.midiChannel === "number" && Number.isFinite(v.midiChannel)) block.midiChannel = Math.max(1, Math.min(16, Math.round(v.midiChannel)));
+  const midiChannel = midiChannelOf(v.midiChannel);
+  if (midiChannel !== undefined) block.midiChannel = midiChannel;
   const bass = instrumentOf(v.bassInstrument);
   if (bass) block.bassInstrument = bass;
   if (v.drone === true) block.drone = true;
@@ -217,6 +294,10 @@ export function sanitizeContent(input: unknown): SongContent | null {
   const valid = arrangement.filter((it) => Object.hasOwn(blocks, it.blockId));
   if (!valid.length) return null;
 
+  const songMelodyInst = instrumentOf(s.melodyInstrument);
+  const songDrumsInst = instrumentOf(s.drumsInstrument);
+  const songBassInst = instrumentOf(s.bassInstrument);
+
   return {
     scaleId: input.scaleId,
     tonic: isInt(input.tonic, 0, 11) ? input.tonic : null,
@@ -225,7 +306,9 @@ export function sanitizeContent(input: unknown): SongContent | null {
       meter: meterOf(s.meter) ?? [4, 4],
       swing: typeof s.swing === "number" && Number.isFinite(s.swing) ? Math.max(0, Math.min(75, s.swing)) : 0,
       instrument: instrumentOf(s.instrument) ?? "piano",
-      ...(instrumentOf(s.melodyInstrument) ? { melodyInstrument: instrumentOf(s.melodyInstrument) } : {}),
+      ...(songMelodyInst ? { melodyInstrument: songMelodyInst } : {}),
+      ...(songDrumsInst ? { drumsInstrument: songDrumsInst } : {}),
+      ...(songBassInst ? { bassInstrument: songBassInst } : {}),
       pattern: patternOf(s.pattern) ?? "block",
       ...(s.voiceLeading === true ? { voiceLeading: true } : {}),
       ...(s.reattack === true ? { reattack: true } : {}),

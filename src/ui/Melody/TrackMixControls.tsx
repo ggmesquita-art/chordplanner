@@ -6,7 +6,7 @@ type Props = {
   label: string;
 };
 
-/** Controles compactos de Mute (M), Solo (S) e Volume por pista (Melodia / Acordes). */
+/** Controles compactos de Mute (M), Solo (S) e Volume por pista (Acordes / Melodia / Bateria / Bassline). */
 export function TrackMixControls({ track, label }: Props) {
   const mix = useStore((s) => s.mixer[track]);
   const setTrackMix = useStore((s) => s.setTrackMix);

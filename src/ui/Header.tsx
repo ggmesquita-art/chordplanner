@@ -11,8 +11,9 @@ import { FileMenu } from "./FileMenu/FileMenu";
 import { InstrumentPicker } from "./InstrumentPicker/InstrumentPicker";
 import { ScalePicker } from "./ScalePicker/ScalePicker";
 import { Segmented } from "./Segmented";
+import { SoundFontManager } from "./SoundFontManager/SoundFontManager";
 
-export function Header({ onOpenAI }: { onOpenAI?: () => void } = {}) {
+export function Header({ onOpenAI, onOpenSF2 }: { onOpenAI?: () => void; onOpenSF2?: () => void } = {}) {
   const tonic = useStore((s) => s.tonic);
   const setTonic = useStore((s) => s.setTonic);
   const accidentals = useStore((s) => s.accidentals);
@@ -24,7 +25,9 @@ export function Header({ onOpenAI }: { onOpenAI?: () => void } = {}) {
   const spell = useSpeller();
   const block = useStore((s) => selectBlock(s));
   const [localAiOpen, setLocalAiOpen] = useState(false);
+  const [localSf2Open, setLocalSf2Open] = useState(false);
   const aiBtnRef = useRef<HTMLButtonElement>(null);
+  const sf2BtnRef = useRef<HTMLButtonElement>(null);
 
   return (
     <header className="header">
@@ -79,7 +82,17 @@ export function Header({ onOpenAI }: { onOpenAI?: () => void } = {}) {
           { value: "dark", text: "☾", ariaLabel: "Escuro", title: "Tema escuro" },
         ]}
       />
-      <InstrumentPicker />
+      <InstrumentPicker filter="melodic" />
+      <button
+        ref={sf2BtnRef}
+        type="button"
+        className="btn sf2-btn"
+        aria-haspopup="dialog"
+        title="Gerenciador de Bancos SoundFont2 (SF2 / SF3)"
+        onClick={() => (onOpenSF2 ? onOpenSF2() : setLocalSf2Open(true))}
+      >
+        🎹 SF2
+      </button>
       <button
         ref={aiBtnRef}
         type="button"
@@ -91,6 +104,14 @@ export function Header({ onOpenAI }: { onOpenAI?: () => void } = {}) {
         ✨ IA Musical
       </button>
       <AboutButton />
+      {!onOpenSF2 && localSf2Open && (
+        <SoundFontManager
+          onClose={() => {
+            setLocalSf2Open(false);
+            sf2BtnRef.current?.focus();
+          }}
+        />
+      )}
       {!onOpenAI && localAiOpen && (
         <AIPanel
           onClose={() => {

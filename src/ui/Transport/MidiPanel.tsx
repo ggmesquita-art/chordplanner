@@ -143,6 +143,34 @@ export function MidiPanel() {
                       ))}
                     </select>
                   </label>
+                  <label className="field">
+                    Saída da bateria (canal)
+                    <select
+                      aria-label="Saída da bateria (canal MIDI)"
+                      value={midi.drumsChannel ?? 10}
+                      onChange={(e) => setMidi({ drumsChannel: Number(e.target.value) })}
+                    >
+                      {Array.from({ length: 16 }, (_, i) => (
+                        <option key={i + 1} value={i + 1}>
+                          {i + 1}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field">
+                    Saída da bassline (canal)
+                    <select
+                      aria-label="Saída da bassline (canal MIDI)"
+                      value={midi.bassChannel ?? 3}
+                      onChange={(e) => setMidi({ bassChannel: Number(e.target.value) })}
+                    >
+                      {Array.from({ length: 16 }, (_, i) => (
+                        <option key={i + 1} value={i + 1}>
+                          {i + 1}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                   <label className="field" title="Compensa a diferença entre o som do navegador e o do DAW">
                     Latência
                     <input type="range" min={-150} max={150} step={5} value={midi.latencyMs} onChange={(e) => setMidi({ latencyMs: Number(e.target.value) })} />

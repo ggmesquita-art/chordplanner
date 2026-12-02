@@ -40,8 +40,10 @@ beforeEach(() => {
   s.setMelodyGrid(0.5);
   s.setMelodyVisible(true);
   useStore.setState({
-    dockPanels: { arrangement: true, melody: true, progression: true },
+    dockPanels: { arrangement: true, melody: true, progression: true, drums: true, bassline: true },
     melodyCompact: false,
+    timelineZoom: 56,
+    timelineFit: false,
   });
 });
 
@@ -161,7 +163,7 @@ describe("Dock com 3 camadas alinhadas", () => {
     const canvasWidthBefore = canvas.style.width;
     expect(widthBefore).toBe("112px"); // 2 * 56
 
-    fireEvent.click(screen.getByRole("button", { name: "Aumentar zoom da linha do tempo" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Aumentar zoom da linha do tempo" })[0]);
     expect(chordCard.style.width).toBe("152px"); // 2 * 76
     expect(canvas.style.width).not.toBe(canvasWidthBefore);
 
@@ -349,11 +351,16 @@ describe("Painéis recolhíveis, modo compacto da melodia e popover em portal", 
     expect(container.querySelector(".melody-scroll")).toBeTruthy();
     expect(container.querySelector(".progression .timeline-scroll")).toBeTruthy();
 
-    // Recolher Melodia
+    // Recolher Melodia (Bateria e Bassline ainda têm eixo, então o gutter segue alinhado)
     fireEvent.click(screen.getByRole("button", { name: "Recolher Melodia" }));
     expect(useStore.getState().dockPanels.melody).toBe(false);
     expect(container.querySelector(".melody-track.panel-collapsed")).toBeTruthy();
     expect(container.querySelector(".melody-scroll")).toBeNull();
+    expect(container.querySelector(".progression .timeline-gutter")).toBeTruthy();
+
+    // Recolher Bateria e Bassline remove o gutter compartilhado da Progressão
+    fireEvent.click(screen.getByRole("button", { name: "Recolher Bateria" }));
+    fireEvent.click(screen.getByRole("button", { name: "Recolher Bassline" }));
     expect(container.querySelector(".progression .timeline-gutter")).toBeNull();
 
     // Recolher Progressão
@@ -362,11 +369,19 @@ describe("Painéis recolhíveis, modo compacto da melodia e popover em portal", 
     expect(container.querySelector(".progression.panel-collapsed")).toBeTruthy();
     expect(container.querySelector(".progression .timeline-scroll")).toBeNull();
 
-    // Expandir novamente os três painéis individualmente
+    // Expandir novamente os painéis individualmente
     fireEvent.click(screen.getByRole("button", { name: "Expandir Arranjo" }));
     fireEvent.click(screen.getByRole("button", { name: "Expandir Melodia" }));
     fireEvent.click(screen.getByRole("button", { name: "Expandir Progressão" }));
-    expect(useStore.getState().dockPanels).toEqual({ arrangement: true, melody: true, progression: true });
+    fireEvent.click(screen.getByRole("button", { name: "Expandir Bateria" }));
+    fireEvent.click(screen.getByRole("button", { name: "Expandir Bassline" }));
+    expect(useStore.getState().dockPanels).toEqual({
+      arrangement: true,
+      melody: true,
+      progression: true,
+      drums: true,
+      bassline: true,
+    });
     expect(container.querySelector(".arrangement .lane")).toBeTruthy();
     expect(container.querySelector(".melody-scroll")).toBeTruthy();
     expect(container.querySelector(".progression .timeline-scroll")).toBeTruthy();

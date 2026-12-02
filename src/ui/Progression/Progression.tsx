@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { improveChords } from "../../ai/trackImprove";
 import { getInstrumentDef } from "../../audio/instruments";
 import { FUNCTION_NAME, harmonicFunction } from "../../core/analysis";
 import { isRest, type Chord } from "../../core/chords";
+import { scaleContext } from "../../core/diatonic";
 import { chordSymbol } from "../../core/modifiers";
 import { blockBpm, blockChordBeats, blockMeter, endingCut, expandArrangement, type PlaybackPattern } from "../../core/song";
 import { GRIDS, METERS, barLinesWithin, formatPosition, gridBeats, meterLabel, missingBeats, stepDuration, type Grid, type Meter } from "../../core/timeline";
@@ -27,9 +29,48 @@ type Props = {
   scrollRef?: React.RefObject<HTMLDivElement | null>;
   onScrollSync?: (scrollLeft: number) => void;
   needleRef?: React.RefObject<HTMLDivElement | null>;
+  onZoomIn?: () => void;
+  onZoomOut?: () => void;
   collapsed?: boolean;
   onToggleCollapse?: () => void;
+  onMoveUp?: () => void;
+  onMoveDown?: () => void;
+  canMoveUp?: boolean;
+  canMoveDown?: boolean;
 };
+
+function renderOrderButtons(
+  onMoveUp?: () => void,
+  onMoveDown?: () => void,
+  canMoveUp = false,
+  canMoveDown = false,
+) {
+  if (!onMoveUp && !onMoveDown) return null;
+  return (
+    <span className="track-order-btns" role="group" aria-label="Reordenar pista Acordes">
+      <button
+        type="button"
+        className="icon-btn tiny track-order-btn"
+        aria-label="Mover Acordes para cima"
+        title="Mover Acordes para cima"
+        disabled={!canMoveUp || !onMoveUp}
+        onClick={onMoveUp}
+      >
+        ▲
+      </button>
+      <button
+        type="button"
+        className="icon-btn tiny track-order-btn"
+        aria-label="Mover Acordes para baixo"
+        title="Mover Acordes para baixo"
+        disabled={!canMoveDown || !onMoveDown}
+        onClick={onMoveDown}
+      >
+        ▼
+      </button>
+    </span>
+  );
+}
 
 /** Régua do card: marca a cada tempo, marca forte + número nos compassos e ligadura nas barras internas. */
 function Ruler({ start, duration, meter }: { start: number; duration: number; meter: Meter }) {
@@ -72,8 +113,14 @@ export function Progression({
   scrollRef,
   onScrollSync,
   needleRef,
+  onZoomIn,
+  onZoomOut,
   collapsed,
   onToggleCollapse,
+  onMoveUp,
+  onMoveDown,
+  canMoveUp = false,
+  canMoveDown = false,
 }: Props = {}) {
   const block = useBlock();
   const song = useStore((s) => s.song);
@@ -95,8 +142,11 @@ export function Progression({
   const [dragFrom, setDragFrom] = useState<number | null>(null);
   const [live, setLive] = useState<{ id: string; beats: number } | null>(null);
   const [announce, setAnnounce] = useState("");
+  const [improveToast, setImproveToast] = useState<string | null>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
   const pendingFocus = useRef<string | null>(null);
+  const variantRef = useRef(0);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const grid = useStore((s) => s.grid);
   const editEnding = useStore((s) => s.editEnding);
   const playScope = useStore((s) => s.playScope);
@@ -118,6 +168,13 @@ export function Progression({
     const events = expandArrangement(song, playScope === "block" ? [selectedItem] : undefined).events;
     return !!events[playhead.eventIndex]?.inEnding;
   }, [playhead, playScope, song, selectedItem]);
+
+  useEffect(
+    () => () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    },
+    [],
+  );
 
   // Refoca o card (pelo id) depois que mover/remover re-renderizou a lista.
   useEffect(() => {
@@ -168,9 +225,20 @@ export function Progression({
     }
   };
 
+  const handleImprove = () => {
+    const activeCtx = ctx ?? scaleContext(0, useStore.getState().scaleId);
+    const variant = variantRef.current++;
+    const res = improveChords(list, activeCtx, instrumentId, variant);
+    actions.setBlockChords(res.items);
+    setImproveToast(res.summary);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setImproveToast(null), 4000);
+  };
+
   return (
     <section className={`progression ${isCollapsed ? "panel-collapsed" : ""}`} aria-label="Progressão">
       <div className="section-head wrap">
+        {renderOrderButtons(onMoveUp, onMoveDown, canMoveUp, canMoveDown)}
         <button
           type="button"
           className="icon-btn tiny panel-collapse-btn"
@@ -233,6 +301,7 @@ export function Progression({
             ))}
           </select>
           <InstrumentPicker
+            filter="melodic"
             value={block.instrument}
             onChange={(id) => actions.setBlockProps(block.id, { instrument: id })}
             inheritLabel={`${getInstrumentDef(song.instrument).name} (herdado)`}
@@ -285,7 +354,48 @@ export function Progression({
         <button type="button" className="btn small" onClick={() => actions.addRest()} title="Inserir respiro / silêncio harmônico (N.C.) — atalho: R">
           + Respiro (N.C.)
         </button>
+        <button
+          type="button"
+          className="btn tiny improve-btn"
+          onClick={handleImprove}
+          aria-label="Improve Acordes"
+          title="Melhora os acordes pela skill music-composition refinando para o instrumento ativo (sem alterar velocity para vibratos)"
+        >
+          ✨ Improve
+        </button>
+        {improveToast && (
+          <span className="improve-toast" role="status">
+            {improveToast}
+          </span>
+        )}
         <TrackMixControls track="chords" label="Acordes" />
+        {(onZoomOut || onZoomIn) && (
+          <div className="zoom-controls" role="group" aria-label="Zoom horizontal dos acordes">
+            <button
+              type="button"
+              className="icon-btn tiny"
+              onClick={onZoomOut}
+              disabled={!onZoomOut}
+              aria-label="Diminuir zoom dos acordes"
+              title="Diminuir zoom horizontal"
+            >
+              −
+            </button>
+            <span className="mono muted small" title="Escala horizontal em pixels por tempo">
+              {Math.round(pxPerBeat)}px
+            </span>
+            <button
+              type="button"
+              className="icon-btn tiny"
+              onClick={onZoomIn}
+              disabled={!onZoomIn}
+              aria-label="Aumentar zoom dos acordes"
+              title="Aumentar zoom horizontal"
+            >
+              +
+            </button>
+          </div>
+        )}
         {region && (
           <span className="region-chip">
             Região: acordes {region.from + 1}–{region.to + 1}

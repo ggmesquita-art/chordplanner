@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
+import { makeBassNote } from "../core/bassline";
 import { makeChord, makeRest, type Chord } from "../core/chords";
 import { makeMelodyNote } from "../core/melody";
 import type { Modifier } from "../core/modifiers";
@@ -330,5 +331,97 @@ describe("Etapa 6: Melodia, N.C. e 0.25 tempo nos exportadores", () => {
     const song = bareSong([mk(0, "maj", 4)]);
     song.blocks[song.arrangement[0].blockId].melody = [makeMelodyNote(64, 0, 8)];
     expect(songToChordPro(song, undefined, { title: "Ext" })).toContain("| [C] . . . | [N.C.] . . . |");
+  });
+});
+
+function basslineFixture(withMelody = false): Song {
+  const song = makeSong();
+  song.bpm = 120;
+  const a = song.blocks[song.arrangement[0].blockId];
+  a.name = "Groove";
+  a.chords = [mk(0, "maj", 4), mk(7, "maj", 4)];
+  a.bassline = [
+    makeBassNote(36, 0, 1.5), // C2 (semínima pontuada) + pausa de colcheia em 1.5..2
+    makeBassNote(43, 2, 0.5), // G2 (colcheia)
+    makeBassNote(40, 2.5, 2), // E2 (atravessa a barra: 1.5 no comp. 1 + 0.5 no comp. 2)
+  ];
+  if (withMelody) {
+    a.melody = [makeMelodyNote(72, 0, 4)];
+  }
+
+  const b = makeBlock("Legado", 1, [mk(9, "m", 4)]);
+  song.blocks[b.id] = b;
+  song.arrangement.push({ id: "leg", blockId: b.id, repeat: 1 });
+  return song;
+}
+
+describe("Task 13: Bassline explícita em MusicXML e ABC", () => {
+  it("MusicXML: emite notas rítmicas, pausas e ligadura na parte de Baixo e fallback legado em bloco sem bassline", () => {
+    const xml = songToMusicXml(basslineFixture(), { title: "Bass XML" });
+    const doc = new DOMParser().parseFromString(xml, "application/xml");
+    expect(doc.getElementsByTagName("parsererror").length).toBe(0);
+
+    const parts = [...doc.getElementsByTagName("part")];
+    expect(parts).toHaveLength(2);
+    const bassMeasures = [...parts[1].getElementsByTagName("measure")];
+    expect(bassMeasures).toHaveLength(3);
+
+    // Soma de durações exata em todos os compassos do Baixo
+    let divisions = 0;
+    for (const m of bassMeasures) {
+      divisions = Number(m.getElementsByTagName("divisions")[0]?.textContent ?? divisions);
+      const sum = [...m.getElementsByTagName("note")]
+        .filter((n) => !n.getElementsByTagName("chord").length)
+        .reduce((acc, n) => acc + Number(n.getElementsByTagName("duration")[0].textContent), 0);
+      expect(sum).toBe(4 * divisions);
+    }
+
+    // Compasso 1: C2, pausa, G2, E2 (com tie start)
+    const m1Notes = [...bassMeasures[0].getElementsByTagName("note")];
+    expect(m1Notes[0].getElementsByTagName("step")[0].textContent).toBe("C");
+    expect(m1Notes[0].getElementsByTagName("octave")[0].textContent).toBe("2");
+    expect(m1Notes[1].getElementsByTagName("rest").length).toBe(1);
+    expect(m1Notes[2].getElementsByTagName("step")[0].textContent).toBe("G");
+    expect(m1Notes[3].getElementsByTagName("step")[0].textContent).toBe("E");
+    expect(m1Notes[3].getElementsByTagName("tie")[0].getAttribute("type")).toBe("start");
+
+    // Compasso 2: E2 (tie stop) + pausas fechando o compasso
+    const m2Notes = [...bassMeasures[1].getElementsByTagName("note")];
+    expect(m2Notes[0].getElementsByTagName("step")[0].textContent).toBe("E");
+    expect(m2Notes[0].getElementsByTagName("tie")[0].getAttribute("type")).toBe("stop");
+    expect(m2Notes.slice(1).every((n) => n.getElementsByTagName("rest").length === 1)).toBe(true);
+
+    // Compasso 3 (bloco sem bassline): fallback legado para fundamental de Am
+    const m3Notes = [...bassMeasures[2].getElementsByTagName("note")];
+    expect(m3Notes).toHaveLength(1);
+    expect(m3Notes[0].getElementsByTagName("step")[0].textContent).toBe("A");
+    expect(m3Notes[0].getElementsByTagName("rest").length).toBe(0);
+  });
+
+  it("ABC: emite voz de Baixo com bassline explícita, pausas, ligadura e soma exata por compasso", () => {
+    const abc = songToAbc(basslineFixture(), { title: "Bass ABC" });
+    expect(abc).toContain("L:1/8\n");
+    for (const v of ["V:1", "V:2"] as const) {
+      const bars = abcBarSums(abc, v);
+      expect(bars).toHaveLength(3);
+      for (const b of bars) expect(b.sum).toBeCloseTo(b.meter[0] / b.meter[1], 9);
+    }
+    expect(abc).toContain("C,,3 z G,, E,,3- | E,,");
+    expect(abc).toContain("A,,8 |]");
+  });
+
+  it("ABC e MusicXML com melodia + bassline colocam bassline explícita na parte/voz 3 (Baixo)", () => {
+    const song = basslineFixture(true);
+    const xml = songToMusicXml(song, { title: "Full" });
+    const doc = new DOMParser().parseFromString(xml, "application/xml");
+    const parts = [...doc.getElementsByTagName("part")];
+    expect(parts).toHaveLength(3);
+    const p3m1 = parts[2].getElementsByTagName("measure")[0];
+    expect(p3m1.getElementsByTagName("step")[0].textContent).toBe("C");
+    expect(p3m1.getElementsByTagName("rest").length).toBe(1);
+
+    const abc = songToAbc(song, { title: "Full ABC" });
+    expect(abc).toContain('V:3 clef=bass name="Baixo"');
+    expect(abc).toContain("C,,3 z G,, E,,3-");
   });
 });

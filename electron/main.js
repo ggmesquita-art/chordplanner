@@ -24,7 +24,7 @@ const ORIGIN = `${SCHEME}://chordplanner`;
 const SAMPLE_HOSTS = new Set(["smpldsnds.github.io", "gleitz.github.io", "goldst.dev"]);
 /** Hosts locais do serviço de IA (music_ai_module) permitidos mesmo em modo offline. */
 const LOCAL_AI_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-const MIME = { ".json": "application/json", ".js": "text/javascript", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".m4a": "audio/mp4", ".wav": "audio/wav", ".sfz": "text/plain" };
+const MIME = { ".json": "application/json", ".js": "application/javascript", ".mjs": "application/javascript", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".m4a": "audio/mp4", ".wav": "audio/wav", ".sfz": "text/plain" };
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, "..");
@@ -628,6 +628,272 @@ function registerAIHandlers() {
   ipcMain.handle("ai:server-status", () => getAIServerStatus());
 }
 
+const SF2_MAX_BYTES = 250 * 1024 * 1024;
+const SF2_ALLOWED_EXTS = new Set([".sf2", ".sf3", ".dls"]);
+const sf2Dir = () => path.join(app.getPath("userData"), "soundfonts");
+const sf2IndexPath = () => path.join(sf2Dir(), "index.json");
+
+function sanitizeSf2Segment(raw) {
+  const cleaned = String(raw ?? "").replace(/[^a-zA-Z0-9._-]/g, "_").replace(/\.{2,}/g, "_");
+  return cleaned.replace(/^_+|_+$/g, "") || "soundfont";
+}
+
+function safeSf2FilePath(fileName) {
+  const dir = path.resolve(sf2Dir());
+  const safeName = sanitizeSf2Segment(fileName);
+  const full = path.resolve(dir, safeName);
+  if (!full.startsWith(dir + path.sep)) {
+    throw new Error("Caminho de arquivo SF2 inválido.");
+  }
+  return { full, safeName };
+}
+
+function isValidRiffSf2(buf) {
+  if (!buf || buf.byteLength <= 12 || buf.byteLength > SF2_MAX_BYTES) return false;
+  const head = buf.subarray(0, 12).toString("ascii");
+  return head.startsWith("RIFF") && (head.slice(8, 12) === "sfbk" || head.slice(8, 12) === "DLS ");
+}
+
+function isPublicHttpsUrl(rawUrl, requireMusicalArtifactsHost) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  const host = parsed.hostname.toLowerCase();
+  if (requireMusicalArtifactsHost) {
+    if (host !== "musical-artifacts.com" && !host.endsWith(".musical-artifacts.com")) return null;
+    return parsed;
+  }
+  if (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host === "0.0.0.0" ||
+    host.endsWith(".local") ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+  ) {
+    return null;
+  }
+  return parsed;
+}
+
+async function fetchMusicalArtifactsWithRedirects(initialUrl) {
+  let current = isPublicHttpsUrl(initialUrl, true);
+  if (!current) {
+    throw new Error("URL de download bloqueada por política de segurança.");
+  }
+  for (let hop = 0; hop < 6; hop++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    let res;
+    try {
+      res = await net.fetch(current.href, {
+        bypassCustomProtocolHandlers: true,
+        redirect: "manual",
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      if (!loc) throw new Error("Redirecionamento sem destino.");
+      const next = isPublicHttpsUrl(new URL(loc, current.href).href, false);
+      if (!next) throw new Error("Redirecionamento para host não permitido.");
+      current = next;
+      continue;
+    }
+    return res;
+  }
+  throw new Error("Excesso de redirecionamentos ao baixar arquivo.");
+}
+
+async function readSf2Index() {
+  try {
+    const raw = await fs.readFile(sf2IndexPath(), "utf8");
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function writeSf2Index(entries) {
+  await fs.mkdir(sf2Dir(), { recursive: true });
+  const target = sf2IndexPath();
+  const tmp = `${target}.${process.pid}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(entries, null, 2), "utf8");
+  await fs.rename(tmp, target);
+}
+
+function normalizeArtifactEntry(raw) {
+  if (!raw || typeof raw !== "object" || raw.planned === true) return null;
+  const id = Number(raw.id);
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  if (!name) return null;
+  const author =
+    typeof raw.author === "string"
+      ? raw.author.trim()
+      : raw.user && typeof raw.user.username === "string"
+        ? raw.user.username.trim()
+        : "";
+  const license =
+    typeof raw.license === "string"
+      ? raw.license.trim()
+      : raw.license && typeof raw.license === "object"
+        ? String(raw.license.short_name ?? raw.license.name ?? "").trim()
+        : "";
+  const tags = Array.isArray(raw.tags)
+    ? raw.tags.map((t) => (typeof t === "string" ? t : t?.name ?? "")).filter(Boolean)
+    : [];
+  const formats = Array.isArray(raw.formats)
+    ? raw.formats.map((f) => (typeof f === "string" ? f : f?.name ?? "")).filter(Boolean)
+    : [];
+  const fileUrl = typeof raw.file === "string" ? raw.file.trim() : typeof raw.download_url === "string" ? raw.download_url.trim() : undefined;
+  if (raw.file === null && !fileUrl && formats.length === 0) return null;
+  return {
+    id,
+    name,
+    author,
+    description: typeof raw.description === "string" ? raw.description.trim() : "",
+    license,
+    tags,
+    formats,
+    favoriteCount: Number(raw.favorite_count ?? raw.favorites_count ?? 0) || 0,
+    ...(typeof raw.download_count === "number" ? { downloadCount: raw.download_count } : {}),
+    ...(fileUrl ? { fileUrl } : {}),
+  };
+}
+
+function registerSF2Handlers() {
+  ipcMain.handle("sf2:list", async () => {
+    const entries = await readSf2Index();
+    return entries.map(({ diskFile: _diskFile, ...meta }) => meta);
+  });
+
+  ipcMain.handle("sf2:read", async (_e, bankId) => {
+    const safeId = sanitizeSf2Segment(bankId);
+    const entries = await readSf2Index();
+    const entry = entries.find((item) => item.id === bankId || sanitizeSf2Segment(item.id) === safeId);
+    if (!entry) return null;
+    const { full } = safeSf2FilePath(entry.diskFile || `${safeId}.sf2`);
+    try {
+      return await fs.readFile(full);
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.handle("sf2:save-local", async (_e, payload) => {
+    const meta = payload?.meta;
+    const rawBuf = payload?.buffer;
+    if (!meta || typeof meta.id !== "string" || !rawBuf) {
+      throw new Error("Dados inválidos para salvar SoundFont.");
+    }
+    const buf = Buffer.from(rawBuf);
+    if (!isValidRiffSf2(buf)) {
+      throw new Error("Arquivo SoundFont inválido ou excede 250 MB.");
+    }
+    const rawExt = path.extname(String(meta.filename ?? "")).toLowerCase();
+    const ext = SF2_ALLOWED_EXTS.has(rawExt) ? rawExt : ".sf2";
+    const safeId = sanitizeSf2Segment(meta.id);
+    const { full, safeName } = safeSf2FilePath(`${safeId}${ext}`);
+    await fs.mkdir(sf2Dir(), { recursive: true });
+    const tmp = `${full}.${process.pid}.tmp`;
+    await fs.writeFile(tmp, buf);
+    await fs.rename(tmp, full);
+
+    const cleanMeta = {
+      ...meta,
+      sizeBytes: buf.byteLength,
+    };
+    const entries = await readSf2Index();
+    const filtered = entries.filter((item) => item.id !== cleanMeta.id);
+    filtered.push({ ...cleanMeta, diskFile: safeName });
+    await writeSf2Index(filtered);
+    return cleanMeta;
+  });
+
+  ipcMain.handle("sf2:remove", async (_e, bankId) => {
+    const safeId = sanitizeSf2Segment(bankId);
+    const entries = await readSf2Index();
+    const removed = entries.find((item) => item.id === bankId || sanitizeSf2Segment(item.id) === safeId);
+    const next = entries.filter((item) => item.id !== bankId && sanitizeSf2Segment(item.id) !== safeId);
+    await writeSf2Index(next);
+    if (removed) {
+      const { full } = safeSf2FilePath(removed.diskFile || `${safeId}.sf2`);
+      await fs.unlink(full).catch(() => {});
+    }
+  });
+
+  ipcMain.handle("sf2:search", async (_e, query, page = 1) => {
+    if (offline) throw new Error("Modo offline ativo.");
+    const params = new URLSearchParams({
+      formats: "sf2",
+      q: String(query ?? "").trim(),
+      page: String(Math.max(1, Number(page) || 1)),
+    });
+    const url = `https://musical-artifacts.com/artifacts.json?${params.toString()}`;
+    const res = await fetchMusicalArtifactsWithRedirects(url);
+    if (!res.ok) throw new Error(`Falha ao buscar no Musical Artifacts (HTTP ${res.status}).`);
+    const data = await res.json();
+    const list = Array.isArray(data) ? data : Array.isArray(data?.artifacts) ? data.artifacts : [];
+    return list.map(normalizeArtifactEntry).filter(Boolean);
+  });
+
+  ipcMain.handle("sf2:download", async (_e, artifactId) => {
+    if (offline) throw new Error("Modo offline ativo.");
+    const id = Number(artifactId);
+    if (!Number.isInteger(id) || id <= 0) throw new Error("ID de artefato inválido.");
+    const detailUrl = `https://musical-artifacts.com/artifacts/${id}.json`;
+    const detailRes = await fetchMusicalArtifactsWithRedirects(detailUrl);
+    if (!detailRes.ok) throw new Error(`Falha ao obter detalhes do artefato (HTTP ${detailRes.status}).`);
+    const detail = await detailRes.json();
+    const rawFile = typeof detail?.file === "string" ? detail.file.trim() : typeof detail?.download_url === "string" ? detail.download_url.trim() : "";
+    if (!rawFile) throw new Error("Artefato sem arquivo disponível para download.");
+
+    const resolvedFileUrl = new URL(rawFile, "https://musical-artifacts.com").href;
+    const fileRes = await fetchMusicalArtifactsWithRedirects(resolvedFileUrl);
+    if (!fileRes.ok) throw new Error(`Falha ao baixar SoundFont (HTTP ${fileRes.status}).`);
+    const contentLength = Number(fileRes.headers.get("content-length") ?? 0);
+    if (contentLength > SF2_MAX_BYTES) {
+      throw new Error("Arquivo excede o limite de 250 MB.");
+    }
+    const buf = Buffer.from(await fileRes.arrayBuffer());
+    if (!isValidRiffSf2(buf)) {
+      throw new Error("O arquivo baixado não é um SoundFont2/SF3/DLS válido.");
+    }
+    const rawFilename = decodeURIComponent(new URL(resolvedFileUrl).pathname.split("/").filter(Boolean).pop() || `${id}.sf2`);
+    const filename = sanitizeSf2Segment(rawFilename);
+    const license =
+      typeof detail?.license === "string"
+        ? detail.license.trim()
+        : detail?.license && typeof detail.license === "object"
+          ? String(detail.license.short_name ?? detail.license.name ?? "").trim()
+          : "";
+    const author =
+      typeof detail?.author === "string"
+        ? detail.author.trim()
+        : detail?.user && typeof detail.user.username === "string"
+          ? detail.user.username.trim()
+          : "";
+    return {
+      buffer: buf,
+      filename,
+      name: typeof detail?.name === "string" ? detail.name.trim() : filename,
+      author,
+      license,
+    };
+  });
+}
+
 function fileResponse(file) {
   const type = MIME[path.extname(file).toLowerCase()] ?? "application/octet-stream";
   return new Response(Readable.toWeb(createReadStream(file)), { headers: { "content-type": type, "access-control-allow-origin": "*" } });
@@ -671,11 +937,14 @@ async function handleSample(req, url) {
 
 function registerProtocols() {
   // App web compilado.
-  protocol.handle(SCHEME, (req) => {
+  protocol.handle(SCHEME, async (req) => {
     const { pathname } = new URL(req.url);
     const rel = decodeURIComponent(pathname === "/" ? "/index.html" : pathname);
     const file = path.normalize(path.join(distDir, rel));
     if (!file.startsWith(distDir + path.sep)) return new Response("não encontrado", { status: 404 });
+    if (path.extname(file).toLowerCase() === ".js" && (await exists(file))) {
+      return fileResponse(file);
+    }
     return net.fetch(pathToFileURL(file).toString());
   });
   // Serviço local de IA (http://127.0.0.1:8765 / localhost): sempre permitido, mesmo com CHORDPLANNER_OFFLINE.
@@ -785,6 +1054,7 @@ if (!mirrorMode && !app.requestSingleInstanceLock()) {
     registerProtocols();
     setPermissions();
     registerAIHandlers();
+    registerSF2Handlers();
     createWindow();
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();

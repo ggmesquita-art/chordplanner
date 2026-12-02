@@ -4,9 +4,12 @@
 import "./toneContext";
 import * as Tone from "tone";
 import { okOnlyCache, type SampleStorage } from "./sampleCache";
-import { ElectricPiano, Mallet, Smolken, Soundfont, SplendidGrandPiano, Versilian } from "smplr";
+import { DrumAbuse, DrumMachine, ElectricPiano, Mallet, Mellotron, Smolken, Soundfont, SplendidGrandPiano, Versilian } from "smplr";
+import { createDrumSynthVoice, resolveDrumMachineGroup } from "./drumSynth";
 import { getInstrumentDef, type InstrumentDef, type SmplrSource, type SynthPreset } from "./instruments";
-import { clearProgress, clearStatus, computeTrackGain, getMixState, pickEviction, reportProgress, setMixState, setStatus, subscribeMix, type MixerState, type TrackBus } from "./status";
+import { initSf2Store, isSf2InstrumentId, parseSf2InstrumentId } from "./sf2Store";
+import { createSf2Voice } from "./sf2Synth";
+import { clearProgress, clearStatus, computeTrackGain, getMixState, pickEviction, reportProgress, setMixState, setStatus, subscribeMix, TRACK_BUSES, type MixerState, type TrackBus } from "./status";
 
 export { pickEviction };
 
@@ -29,6 +32,7 @@ export const LOAD_TIMEOUT_MS = 20_000;
 // ——— Saída ————————————————————————————————————————————————————————————
 
 let master: Tone.Gain | null = null;
+let dryMasterNode: Tone.Gain | null = null;
 let limiterNode: Tone.Limiter | null = null;
 
 /** Bus master: EQ → compressor → reverb → limiter. Cola os timbres e evita clipping. */
@@ -45,6 +49,18 @@ export function output(): Tone.Gain {
   return master;
 }
 
+/** Bus seco (sem reverb longo): EQ → compressor → limiter, para bateria e bassline definidos. */
+export function dryMaster(): Tone.Gain {
+  if (!dryMasterNode) {
+    output();
+    const comp = new Tone.Compressor({ threshold: -20, ratio: 3, attack: 0.01, release: 0.25 });
+    const eq = new Tone.EQ3({ low: 0, mid: -1.5, high: 1.5, lowFrequency: 200, highFrequency: 4200 });
+    dryMasterNode = new Tone.Gain(0.8);
+    dryMasterNode.chain(eq, comp, limiterNode!);
+  }
+  return dryMasterNode;
+}
+
 /** Entrada do limiter (depois do reverb): para o clique do metrônomo, que não deve ficar "molhado". */
 export function limiterInput(): Tone.ToneAudioNode {
   output();
@@ -58,7 +74,7 @@ export function trackEffectiveGain(track: TrackBus): number {
 }
 
 function applyBusGains(mix: MixerState) {
-  for (const track of ["chords", "melody"] as const) {
+  for (const track of TRACK_BUSES) {
     const node = busNodes[track];
     if (node) node.gain.rampTo(computeTrackGain(mix, track), 0.02);
   }
@@ -68,7 +84,8 @@ subscribeMix(applyBusGains);
 
 function trackOutput(track: TrackBus = "chords"): Tone.Gain {
   if (!busNodes[track]) {
-    busNodes[track] = new Tone.Gain(trackEffectiveGain(track)).connect(output());
+    const dest = track === "drums" || track === "bass" ? dryMaster() : output();
+    busNodes[track] = new Tone.Gain(trackEffectiveGain(track)).connect(dest);
   }
   return busNodes[track]!;
 }
@@ -98,6 +115,9 @@ const chorus = (frequency = 1.2, depth = 0.5, wet = 0.4) => new Tone.Chorus({ fr
 
 /** Cria o synth e devolve a voz com `dispose` (solta notas e descarta synths e efeitos). */
 function createSynth(preset: SynthPreset, track: TrackBus = "chords"): Voice & { dispose: () => void } {
+  if (preset === "drum-kit") {
+    return createDrumSynthVoice(trackOutput(track));
+  }
   const nodes: Fx[] = [];
   // Liga o synth numa cadeia de efeitos até o bus da pista. Efeitos com LFO já saem ligados.
   const fx: Wire = (synth, ...effects) => {
@@ -225,6 +245,136 @@ function buildSynth(preset: SynthPreset, fx: Wire): RawVoice {
       });
       return layer([fx(a, chorus(0.3, 0.3, 0.3))], [fx(b)]);
     }
+    case "synth-bass": {
+      const s = new Tone.PolySynth(Tone.MonoSynth, {
+        oscillator: { type: "fatsawtooth", count: 2, spread: 10 },
+        filter: { type: "lowpass", rolloff: -24, Q: 2.2 },
+        filterEnvelope: { attack: 0.002, decay: 0.22, sustain: 0.25, release: 0.3, baseFrequency: 110, octaves: 3.2 },
+        envelope: { attack: 0.003, decay: 0.25, sustain: 0.75, release: 0.2 },
+        volume: -14,
+      });
+      return fx(s);
+    }
+    case "reese-bass": {
+      const s = new Tone.PolySynth(Tone.MonoSynth, {
+        oscillator: { type: "fatsawtooth", count: 3, spread: 28 },
+        filter: { type: "lowpass", rolloff: -24, Q: 1.5 },
+        filterEnvelope: { attack: 0.02, decay: 0.4, sustain: 0.65, release: 0.4, baseFrequency: 95, octaves: 2.6 },
+        envelope: { attack: 0.01, decay: 0.3, sustain: 0.85, release: 0.25 },
+        volume: -16,
+      });
+      return fx(s, new Tone.Distortion({ distortion: 0.16, wet: 0.24 }), chorus(0.45, 0.5, 0.35));
+    }
+    case "acid-bass": {
+      const s = new Tone.PolySynth(Tone.MonoSynth, {
+        oscillator: { type: "sawtooth" },
+        filter: { type: "lowpass", rolloff: -24, Q: 6.5 },
+        filterEnvelope: { attack: 0.002, decay: 0.24, sustain: 0.08, release: 0.15, baseFrequency: 120, octaves: 4.2 },
+        envelope: { attack: 0.002, decay: 0.28, sustain: 0.35, release: 0.14 },
+        volume: -14,
+      });
+      return fx(s, new Tone.Distortion({ distortion: 0.25, wet: 0.28 }));
+    }
+    case "sub-808": {
+      const sub = new Tone.PolySynth(Tone.MonoSynth, {
+        oscillator: { type: "sine" },
+        filter: { type: "lowpass", rolloff: -12, Q: 0.6 },
+        filterEnvelope: { attack: 0.001, decay: 0.12, sustain: 0.4, release: 0.4, baseFrequency: 80, octaves: 2 },
+        envelope: { attack: 0.002, decay: 0.85, sustain: 0.45, release: 0.45 },
+        volume: -10,
+      });
+      const overtone = new Tone.PolySynth(Tone.Synth, {
+        oscillator: { type: "triangle" },
+        envelope: { attack: 0.002, decay: 0.35, sustain: 0.1, release: 0.2 },
+        volume: -24,
+      });
+      return layer([fx(sub)], [fx(overtone)]);
+    }
+    case "lofi-keys": {
+      const s = new Tone.PolySynth(Tone.Synth, {
+        oscillator: { type: "triangle" },
+        envelope: { attack: 0.006, decay: 1.3, sustain: 0.35, release: 0.9 },
+        volume: -14,
+      });
+      return fx(s, new Tone.Filter({ type: "lowpass", frequency: 2400 }), new Tone.Vibrato({ frequency: 3.2, depth: 0.045 }), chorus(0.7, 0.4, 0.3));
+    }
+    case "dream-pad": {
+      const body = new Tone.PolySynth(Tone.Synth, {
+        oscillator: { type: "fattriangle", count: 4, spread: 32 },
+        envelope: { attack: 1.1, decay: 1.2, sustain: 0.85, release: 3.2 },
+        volume: -20,
+      });
+      const shimmer = new Tone.PolySynth(Tone.Synth, {
+        oscillator: { type: "sine" },
+        envelope: { attack: 1.5, decay: 1.4, sustain: 0.75, release: 3.5 },
+        volume: -27,
+      });
+      const auto = new Tone.AutoFilter({ frequency: 0.06, baseFrequency: 500, octaves: 2.2, wet: 0.45 });
+      return layer(
+        [fx(body, auto, chorus(0.5, 0.6, 0.45), new Tone.PingPongDelay({ delayTime: "4n", feedback: 0.25, wet: 0.2 }))],
+        [fx(shimmer, chorus(0.8, 0.5, 0.4)), 12],
+      );
+    }
+    case "warm-brass": {
+      const s = new Tone.PolySynth(Tone.MonoSynth, {
+        oscillator: { type: "fatsawtooth", count: 3, spread: 16 },
+        filter: { type: "lowpass", rolloff: -24, Q: 1.1 },
+        filterEnvelope: { attack: 0.09, decay: 0.4, sustain: 0.55, release: 0.4, baseFrequency: 240, octaves: 3.1 },
+        envelope: { attack: 0.08, decay: 0.3, sustain: 0.8, release: 0.45 },
+        volume: -19,
+      });
+      return fx(s, chorus(0.8, 0.35, 0.3));
+    }
+    case "drawbar-organ": {
+      const fundamental = new Tone.PolySynth(Tone.Synth, {
+        oscillator: { type: "sine" },
+        envelope: { attack: 0.005, decay: 0.1, sustain: 0.9, release: 0.08 },
+        volume: -16,
+      });
+      const octave = new Tone.PolySynth(Tone.Synth, {
+        oscillator: { type: "sine" },
+        envelope: { attack: 0.005, decay: 0.1, sustain: 0.85, release: 0.08 },
+        volume: -21,
+      });
+      const twelfth = new Tone.PolySynth(Tone.Synth, {
+        oscillator: { type: "sine" },
+        envelope: { attack: 0.005, decay: 0.1, sustain: 0.75, release: 0.08 },
+        volume: -26,
+      });
+      return layer(
+        [fx(fundamental, new Tone.Tremolo({ frequency: 5.5, depth: 0.28, spread: 180 }), chorus(1.2, 0.4, 0.35))],
+        [fx(octave, chorus(1.2, 0.4, 0.3)), 12],
+        [fx(twelfth), 19],
+      );
+    }
+    case "arp-pluck": {
+      const s = new Tone.PolySynth(Tone.MonoSynth, {
+        oscillator: { type: "sawtooth" },
+        filter: { type: "lowpass", rolloff: -24, Q: 2.2 },
+        filterEnvelope: { attack: 0.001, decay: 0.14, sustain: 0.02, release: 0.15, baseFrequency: 400, octaves: 4.5 },
+        envelope: { attack: 0.001, decay: 0.28, sustain: 0, release: 0.2 },
+        volume: -16,
+      });
+      return fx(s, new Tone.PingPongDelay({ delayTime: "16n", feedback: 0.2, wet: 0.18 }));
+    }
+    case "chiptune": {
+      const s = new Tone.PolySynth(Tone.Synth, {
+        oscillator: { type: "square" },
+        envelope: { attack: 0.001, decay: 0.18, sustain: 0.35, release: 0.05 },
+        volume: -20,
+      });
+      return fx(s, new Tone.PingPongDelay({ delayTime: "16n", feedback: 0.12, wet: 0.1 }));
+    }
+    case "cinematic-strings": {
+      const s = new Tone.PolySynth(Tone.MonoSynth, {
+        oscillator: { type: "fatsawtooth", count: 5, spread: 34 },
+        filter: { type: "lowpass", rolloff: -24, Q: 0.8 },
+        filterEnvelope: { attack: 0.45, decay: 1, sustain: 0.7, release: 1.6, baseFrequency: 320, octaves: 2.8 },
+        envelope: { attack: 0.45, decay: 0.8, sustain: 0.85, release: 1.8 },
+        volume: -22,
+      });
+      return fx(s, chorus(0.7, 0.55, 0.45));
+    }
     case "poly":
     default: {
       // Poly analógico quente: 3 serras desafinadas, filtro com envelope, chorus estéreo.
@@ -258,7 +408,7 @@ function sampleUrls(def: InstrumentDef): Record<number, string> {
   return urls;
 }
 
-type SmplrInstrument = ReturnType<typeof Soundfont>;
+type SmplrInstrument = ReturnType<typeof Soundfont> | Mellotron | DrumMachine | DrumAbuse;
 
 type Loaded = {
   id: string;
@@ -363,10 +513,60 @@ function createSmplr(src: SmplrSource, onLoadProgress: (p: { loaded: number; tot
       return Versilian(ctx, { ...common, instrument: src.name });
     case "soundfont":
       return Soundfont(ctx, { ...common, instrument: src.name, kit: "MusyngKite" });
+    case "mellotron":
+      return Mellotron(ctx, { ...common, instrument: src.name });
+    case "drum-machine":
+      return DrumMachine(ctx, { ...common, instrument: src.name });
+    case "drum-abuse":
+      return DrumAbuse(ctx, { ...common, source: { kind: "machine", machine: src.name } });
   }
 }
 
-function smplrVoice(inst: SmplrInstrument): Voice {
+function drumMachineVoice(inst: DrumMachine | DrumAbuse, fallbackDrum: Voice): Voice {
+  const vel = (v: number) => Math.max(1, Math.round(v * 127));
+  const groups = inst.getGroupNames();
+  let openHatStop: ((time?: number) => void) | null = null;
+  const trigger = (notes: string[], duration: number, time?: number, velocity = 0.8, withDuration = true) => {
+    for (const n of notes) {
+      const midi = Math.round(Tone.Frequency(n).toMidi());
+      const group = resolveDrumMachineGroup(midi, groups);
+      if (midi === 42 || midi === 44) {
+        openHatStop?.(time);
+        openHatStop = null;
+        fallbackDrum.triggerRelease([Tone.Frequency(46, "midi").toNote()], time);
+      }
+      if (group) {
+        const stopFn = inst.start({ note: group, velocity: vel(velocity), time });
+        if (midi === 46) openHatStop = stopFn;
+      } else if (withDuration) {
+        fallbackDrum.triggerAttackRelease([n], duration, time, velocity);
+      } else {
+        fallbackDrum.triggerAttack([n], time, velocity);
+      }
+    }
+  };
+  return {
+    triggerAttackRelease: (notes, duration, time, velocity = 0.8) => trigger(notes, duration, time, velocity, true),
+    triggerAttack: (notes, time, velocity = 0.8) => trigger(notes, 0.25, time, velocity, false),
+    triggerRelease: (notes, time) => {
+      for (const n of notes) {
+        if (Math.round(Tone.Frequency(n).toMidi()) === 46) {
+          openHatStop?.(time);
+          openHatStop = null;
+        }
+      }
+      fallbackDrum.triggerRelease(notes, time);
+    },
+    releaseAll: (time) => {
+      openHatStop?.(time);
+      openHatStop = null;
+      inst.stop();
+      fallbackDrum.releaseAll(time);
+    },
+  };
+}
+
+function smplrVoice(inst: ReturnType<typeof Soundfont>): Voice {
   const vel = (v: number) => Math.max(1, Math.round(v * 127));
   // Notas sem duração (teclado MIDI): o smplr devolve a função que as solta.
   const held = new Map<number, (time?: number) => void>();
@@ -399,13 +599,13 @@ const loaded = new Map<string, Loaded>();
 
 const fallbackVoices: Partial<Record<TrackBus, Voice>> = {};
 /** Synth que toca no lugar de um instrumento ainda carregando (ou que falhou). Compartilhado por pista. */
-export const fallback = (track: TrackBus = "chords"): Voice => (fallbackVoices[track] ??= createSynth("poly", track));
+export const fallback = (track: TrackBus = "chords"): Voice =>
+  (fallbackVoices[track] ??= track === "drums" ? createDrumSynthVoice(trackOutput("drums")) : createSynth("poly", track));
 
 /** Solta as notas de todos os instrumentos carregados (e do synth de reserva). */
 export function releaseAllVoices() {
   loaded.forEach((l) => l.voice.releaseAll());
-  fallbackVoices.chords?.releaseAll();
-  fallbackVoices.melody?.releaseAll();
+  for (const track of TRACK_BUSES) fallbackVoices[track]?.releaseAll();
 }
 
 // ——— Descarte (LRU) ———
@@ -430,10 +630,15 @@ function disposeKey(key: string) {
   if (![...loaded.values()].some((e) => e.instId === entry.instId)) clearStatus(entry.instId);
 }
 
-/** Descarta um instrumento (e sua cópia na pista de melodia, se houver): solta as notas e libera nós/instância. */
+/** Descarta um instrumento (e sua cópia em qualquer pista): solta as notas e libera nós/instância. */
 export function disposeInstrument(id: string) {
-  disposeKey(id);
-  if (!id.startsWith("melody:")) disposeKey(`melody:${id}`);
+  if (TRACK_BUSES.some((t) => t !== "chords" && id.startsWith(`${t}:`))) {
+    disposeKey(id);
+    return;
+  }
+  for (const track of TRACK_BUSES) {
+    disposeKey(instrumentCacheKey(id, track));
+  }
 }
 
 function evictExcess(keep: string) {
@@ -452,7 +657,7 @@ function evictExcess(keep: string) {
 
 let clock = 0;
 
-export const instrumentCacheKey = (id: string, track: TrackBus = "chords") => (track === "chords" ? id : `melody:${id}`);
+export const instrumentCacheKey = (id: string, track: TrackBus = "chords") => (track === "chords" ? id : `${track}:${id}`);
 
 export function ensureInstrument(id: string, track: TrackBus = "chords"): Loaded {
   const key = instrumentCacheKey(id, track);
@@ -462,12 +667,41 @@ export function ensureInstrument(id: string, track: TrackBus = "chords"): Loaded
     return existing;
   }
   const def = getInstrumentDef(id);
-  if (def.engine === "synth") {
+  if (def.engine === "synth" && !isSf2InstrumentId(id)) {
     const voice = createSynth(def.source.preset ?? "poly", track);
     const entry: Loaded = { id: key, instId: id, voice, sampled: false, lastUsed: ++clock, disposed: false, release: voice.dispose };
     loaded.set(key, entry);
     evictExcess(key);
     setStatus(id, "ready");
+    return entry;
+  }
+  const sf2Ref = def.source.sf2 ?? (isSf2InstrumentId(id) ? parseSf2InstrumentId(id) : null);
+  if (sf2Ref) {
+    const entry: Loaded = { id: key, instId: id, voice: fallback(track), sampled: true, lastUsed: ++clock, disposed: false };
+    loaded.set(key, entry);
+    evictExcess(key);
+    setStatus(id, "loading");
+    void withTimeout(
+      initSf2Store().then(() => (entry.disposed ? null : createSf2Voice(sf2Ref, track, sink(track)))),
+      LOAD_TIMEOUT_MS,
+    ).then(
+      (voice) => {
+        if (!voice || entry.disposed) {
+          voice?.dispose();
+          return;
+        }
+        entry.voice = voice;
+        entry.release = voice.dispose;
+        clearProgress(id);
+        setStatus(id, "ready");
+      },
+      (err: unknown) => {
+        if (entry.disposed) return;
+        console.warn(`SF2 falhou para ${def.name}; usando fallback`, err);
+        clearProgress(id);
+        setStatus(id, "error");
+      },
+    );
     return entry;
   }
   // Enquanto os samples carregam, um synth toca no lugar.
@@ -491,13 +725,42 @@ export function ensureInstrument(id: string, track: TrackBus = "chords"): Loaded
     fallBackToGm();
     return entry;
   }
+  const isDrumSmplr = def.source.smplr.kind === "drum-machine" || def.source.smplr.kind === "drum-abuse";
   try {
     const inst = createSmplr(def.source.smplr, (p) => void (smplrActive && reportProgress(id, p)), track);
-    entry.release = () => inst.dispose();
-    withTimeout(inst.ready, LOAD_TIMEOUT_MS).then(
+    if (isDrumSmplr) {
+      const drumInst = inst as DrumMachine | DrumAbuse;
+      const drumFallback = createDrumSynthVoice(trackOutput(track));
+      entry.release = () => {
+        drumInst.dispose();
+        drumFallback.dispose();
+      };
+      withTimeout(drumInst.ready, LOAD_TIMEOUT_MS).then(
+        () => {
+          if (entry.disposed) return;
+          entry.voice = drumMachineVoice(drumInst, drumFallback);
+          clearProgress(id);
+          setStatus(id, "ready");
+        },
+        (err: unknown) => {
+          smplrActive = false;
+          if (entry.disposed) return;
+          console.warn(`smplr bateria falhou para ${def.name}; usando synth de bateria`, err);
+          drumInst.dispose();
+          clearProgress(id);
+          entry.voice = drumFallback;
+          entry.release = () => drumFallback.dispose();
+          setStatus(id, "ready");
+        },
+      );
+      return entry;
+    }
+    const melodicInst = inst as ReturnType<typeof Soundfont>;
+    entry.release = () => melodicInst.dispose();
+    withTimeout(melodicInst.ready, LOAD_TIMEOUT_MS).then(
       () => {
         if (entry.disposed) return;
-        entry.voice = smplrVoice(inst);
+        entry.voice = smplrVoice(melodicInst);
         clearProgress(id);
         setStatus(id, "ready");
       },
@@ -508,6 +771,16 @@ export function ensureInstrument(id: string, track: TrackBus = "chords"): Loaded
       },
     );
   } catch (err) {
+    if (isDrumSmplr) {
+      smplrActive = false;
+      console.warn(`smplr bateria indisponível para ${def.name}; usando synth de bateria`, err);
+      clearProgress(id);
+      const drumFallback = createDrumSynthVoice(trackOutput(track));
+      entry.voice = drumFallback;
+      entry.release = () => drumFallback.dispose();
+      setStatus(id, "ready");
+      return entry;
+    }
     console.warn(`smplr indisponível para ${def.name}; usando FluidR3`, err);
     fallBackToGm();
   }
@@ -515,6 +788,6 @@ export function ensureInstrument(id: string, track: TrackBus = "chords"): Loaded
 }
 
 /** Pré-carrega um instrumento (ex.: ao selecioná-lo). */
-export function preload(id: string) {
-  ensureInstrument(id);
+export function preload(id: string, track?: TrackBus) {
+  ensureInstrument(id, track ?? "chords");
 }

@@ -19,6 +19,10 @@ export type PlayOptions = {
   channelFor: (blockId: string) => number;
   /** Canal MIDI da pista de melodia em cada bloco. */
   melodyChannelFor?: (blockId: string) => number;
+  /** Canal MIDI da pista de bateria em cada bloco. */
+  drumsChannelFor?: (blockId: string) => number;
+  /** Canal MIDI da pista de bassline em cada bloco. */
+  bassChannelFor?: (blockId: string) => number;
   /** Estado inicial de volume/mute/solo das pistas. */
   mixer?: MixerState;
   onEvent: (index: number) => void;
@@ -139,9 +143,9 @@ export function stop() {
 }
 
 /** Dispare e esqueça: a UI não espera. */
-export function preload(id: string) {
+export function preload(id: string, track?: TrackBus) {
   loadPlayer().then(
-    (m) => m.preload(id),
+    (m) => m.preload(id, track),
     (err: unknown) => console.warn(`falha ao carregar o motor de áudio para ${id}`, err),
   );
 }

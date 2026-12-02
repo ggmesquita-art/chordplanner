@@ -427,3 +427,129 @@ def test_validator_penalizes_large_chord_leaps():
     report = SymbolicValidator.validate_score(score, plan)
     assert report.voice_leading_score < 0.3
     assert any("leaps" in w.lower() for w in report.warnings)
+
+
+def test_validator_audits_drums_silent_bars_and_polyphony():
+    req = GenerationRequest(
+        camelot_key=CamelotKey._8B,
+        genre="rock",
+        section_lengths=[4],
+        target_tracks=[TrackRole.DRUMS],
+    )
+    planner = LLMPlanner(api_key="")
+    plan = asyncio.run(planner.create_generation_plan(req))
+
+    # Bar 1 silent, bar 2 has 5 simultaneous drum hits (> 4-limb physical limit)
+    drum_bars = [
+        Bar(
+            notes=[
+                Note(pitch=36, velocity=100, onset_ticks=0, duration_ticks=240),
+                Note(pitch=38, velocity=100, onset_ticks=480, duration_ticks=240),
+            ]
+        ),
+        Bar(notes=[]),
+        Bar(
+            notes=[
+                Note(pitch=p, velocity=95, onset_ticks=0, duration_ticks=240)
+                for p in (36, 38, 42, 46, 49)
+            ]
+        ),
+        Bar(
+            notes=[
+                Note(pitch=36, velocity=100, onset_ticks=0, duration_ticks=240),
+                Note(pitch=42, velocity=85, onset_ticks=480, duration_ticks=240),
+            ]
+        ),
+    ]
+    score = Score(
+        resolution=480,
+        tempo=500000,
+        tracks=[Track(bars=drum_bars, instrument=0, track_type="drum")],
+    )
+    report = SymbolicValidator.validate_score(
+        score, plan, track_roles=[TrackRole.DRUMS], target_roles=[TrackRole.DRUMS]
+    )
+    assert report.is_valid is False
+    assert TrackRole.DRUMS in report.failed_roles
+    assert 1 in report.failed_bars
+    assert any("silent" in w.lower() for w in report.warnings)
+    assert any("4-limb" in w.lower() or "polyphony" in w.lower() for w in report.warnings)
+
+
+def test_validator_audits_bass_register_and_monotonia():
+    plan = TheoreticalPlan(
+        camelot_key=CamelotKey._8A,
+        tonic_pc=9,
+        tonic_name="A",
+        scale_id="minor",
+        scale_pitches=[9, 11, 0, 2, 4, 5, 7],
+        genre="pop",
+        total_bars=4,
+        chord_progression_per_bar=["Am", "Am", "Am", "Am"],
+        target_roles_order=[TrackRole.BASS],
+        primer_python_code="",
+    )
+    # Stuck on single out-of-register pitch 81 (A5) across 4 bars
+    bass_bars = [
+        Bar(notes=[Note(pitch=81, velocity=80, onset_ticks=0, duration_ticks=1920)])
+        for _ in range(4)
+    ]
+    score = Score(
+        resolution=480,
+        tempo=500000,
+        tracks=[Track(bars=bass_bars, instrument=33, track_type="melodic")],
+    )
+    report = SymbolicValidator.validate_score(
+        score, plan, track_roles=[TrackRole.BASS], target_roles=[TrackRole.BASS]
+    )
+    assert report.is_valid is False
+    assert TrackRole.BASS in report.failed_roles
+    assert report.metrics_by_role["bass"] < 0.6
+    assert any("single repeated pitch" in w.lower() for w in report.warnings)
+    assert any("24-64" in w for w in report.warnings)
+
+
+def test_validator_chord_aware_and_voice_leading_multi_track():
+    plan = TheoreticalPlan(
+        camelot_key=CamelotKey._8A,
+        tonic_pc=9,
+        tonic_name="A",
+        scale_id="minor",
+        scale_pitches=[9, 11, 0, 2, 4, 5, 7],
+        genre="lofi",
+        total_bars=4,
+        chord_progression_per_bar=["Am7", "Dm7", "E7", "Am7"],
+        target_roles_order=[TrackRole.CHORDS, TrackRole.MELODY],
+        primer_python_code="",
+    )
+    # Bar 2 uses E7 with G#4 (pitch 68), which is outside A natural minor but IN E7 chord!
+    chord_bars = [
+        Bar(notes=[Note(pitch=p, velocity=80, onset_ticks=0, duration_ticks=1920) for p in (57, 60, 64, 67)]),
+        Bar(notes=[Note(pitch=p, velocity=80, onset_ticks=0, duration_ticks=1920) for p in (57, 62, 65, 69)]),
+        Bar(notes=[Note(pitch=p, velocity=80, onset_ticks=0, duration_ticks=1920) for p in (56, 59, 62, 64)]),
+        Bar(notes=[Note(pitch=p, velocity=80, onset_ticks=0, duration_ticks=1920) for p in (57, 60, 64, 67)]),
+    ]
+    # Melody with smooth voice leading on bars 0-1 and huge 18-semitone jump on bars 2-3
+    mel_bars = [
+        Bar(notes=[Note(pitch=72, velocity=85, onset_ticks=0, duration_ticks=1920)]),
+        Bar(notes=[Note(pitch=74, velocity=85, onset_ticks=0, duration_ticks=1920)]),
+        Bar(notes=[Note(pitch=92, velocity=85, onset_ticks=0, duration_ticks=1920)]),
+        Bar(notes=[Note(pitch=69, velocity=85, onset_ticks=0, duration_ticks=1920)]),
+    ]
+    score = Score(
+        resolution=480,
+        tempo=500000,
+        tracks=[
+            Track(bars=chord_bars, instrument=0, track_type="melodic"),
+            Track(bars=mel_bars, instrument=80, track_type="melodic"),
+        ],
+    )
+    report = SymbolicValidator.validate_score(
+        score,
+        plan,
+        track_roles=[TrackRole.CHORDS, TrackRole.MELODY],
+        target_roles=[TrackRole.CHORDS, TrackRole.MELODY],
+    )
+    assert report.scale_adherence == pytest.approx(1.0)
+    assert report.out_of_scale_bars == []
+    assert report.voice_leading_score < 0.95  # melody track leaps factored in!

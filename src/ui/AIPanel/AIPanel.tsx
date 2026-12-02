@@ -18,8 +18,10 @@ import {
   type DesktopAIServerStatus,
   type GenerationMode,
   type GenerationResult,
+  type HarmonicStrictness,
   type TheoreticalPlan,
   type TrackRole,
+  type ValidationReport,
 } from "../../ai/client";
 import { buildOfflineSkillPlan, generateOfflineSkillPatch } from "../../ai/skillFallback";
 import { camelotNeighbors, fromCamelotCode, toCamelotCode, type CamelotCode } from "../../core/camelot";
@@ -28,7 +30,7 @@ import { scaleContext } from "../../core/diatonic";
 import { blockBeats } from "../../core/song";
 import { gridBeats } from "../../core/timeline";
 import { keyLabel } from "../../core/view";
-import { blockKey, selectBlock, selectEditChords, selectEditMelody, useStore } from "../../state/store";
+import { blockKey, selectBlock, selectEditBassline, selectEditChords, selectEditDrums, selectEditMelody, useStore } from "../../state/store";
 
 type Props = {
   onClose: () => void;
@@ -36,28 +38,76 @@ type Props = {
   fetchImpl?: typeof fetch;
 };
 
-const MODE_OPTIONS: { id: GenerationMode; label: string; desc: string }[] = [
-  {
-    id: "harmonize",
-    label: "Harmonizar Melodia",
-    desc: "Usa a melodia do Piano Roll para gerar progressão de acordes e baixo.",
-  },
-  {
-    id: "melody",
-    label: "Gerar Melodia",
-    desc: "Usa os acordes do bloco atual para gerar uma melodia expressiva.",
-  },
-  {
-    id: "full",
-    label: "Bloco Completo",
-    desc: "Gera acordes, melodia e camada de baixo juntos na chave ativa.",
-  },
-  {
-    id: "inpaint",
-    label: "Inpainting de Compassos",
-    desc: "Regenera apenas o intervalo de compassos selecionado, preservando o resto.",
-  },
+type GenerationScope = "block" | "inpaint";
+
+type TargetRoleId = "chords" | "melody" | "bass" | "drums";
+
+const ROLE_OPTIONS: { id: TargetRoleId; label: string; shortLabel: string }[] = [
+  { id: "chords", label: "Harmonia / Acordes", shortLabel: "Harmonia" },
+  { id: "melody", label: "Melodia", shortLabel: "Melodia" },
+  { id: "bass", label: "Bassline", shortLabel: "Bassline" },
+  { id: "drums", label: "Bateria", shortLabel: "Bateria" },
 ];
+
+const ROLE_SHORT_LABELS: Record<string, string> = {
+  chords: "Harmonia",
+  melody: "Melodia",
+  bass: "Bassline",
+  drums: "Bateria",
+  pad: "Pad",
+};
+
+const ROLE_PRESETS: { id: string; label: string; roles: TargetRoleId[] }[] = [
+  { id: "only-chords", label: "Só Harmonia", roles: ["chords"] },
+  { id: "only-melody", label: "Só Melodia", roles: ["melody"] },
+  { id: "only-bass", label: "Só Bassline", roles: ["bass"] },
+  { id: "only-drums", label: "Só Bateria", roles: ["drums"] },
+  { id: "all", label: "Todas", roles: ["chords", "melody", "bass", "drums"] },
+];
+
+const STRICTNESS_OPTIONS: { id: HarmonicStrictness; label: string; hint: string }[] = [
+  { id: "strict", label: "Estrito", hint: "100% diatônico na escala ativa" },
+  { id: "balanced", label: "Equilibrado", hint: "Escala ativa + tensões dos acordes" },
+  { id: "creative", label: "Criativo", hint: "Permite notas de passagem e cromatismos" },
+];
+
+function formatScorePct(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return val <= 1 ? Math.round(val * 100) : Math.round(val);
+}
+
+function nextVariationSeed(previousSeed: number): number {
+  let candidate = Math.floor(Math.random() * 900000) + 100000;
+  if (candidate === previousSeed) candidate += 1;
+  return candidate;
+}
+
+function resolveGenerationMode(scope: GenerationScope, roles: readonly TrackRole[]): GenerationMode {
+  if (scope === "inpaint") return "inpaint";
+  if (roles.length === 1) {
+    const only = roles[0];
+    if (only === "chords") return "harmonize";
+    if (only === "melody") return "melody";
+    if (only === "bass") return "bass";
+    if (only === "drums") return "drums";
+  }
+  if (
+    roles.length === 4 &&
+    roles.includes("chords") &&
+    roles.includes("melody") &&
+    roles.includes("bass") &&
+    roles.includes("drums")
+  ) {
+    return "full";
+  }
+  return "custom";
+}
+
+function sameRoleSet(a: readonly TrackRole[], b: readonly TrackRole[]): boolean {
+  if (a.length !== b.length) return false;
+  const setA = new Set(a);
+  return b.every((r) => setA.has(r));
+}
 
 const GENRE_LABELS: Record<string, string> = {
   pop: "Pop",
@@ -97,10 +147,18 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
   const scaleId = useStore((s) => s.scaleId);
   const accidentals = useStore((s) => s.accidentals);
   const melodyGrid = useStore((s) => s.melodyGrid);
+  const drumsGrid = useStore((s) => s.drumsGrid);
+  const basslineGrid = useStore((s) => s.basslineGrid);
   const editChords = useStore((s) => selectEditChords(s));
   const editMelody = useStore((s) => selectEditMelody(s));
+  const editDrums = useStore((s) => selectEditDrums(s));
+  const editBassline = useStore((s) => selectEditBassline(s));
   const canUndo = useStore((s) => s.past.length > 0);
   const applyAIGeneration = useStore((s) => s.applyAIGeneration);
+  const setDrumsVisible = useStore((s) => s.setDrumsVisible);
+  const setBasslineVisible = useStore((s) => s.setBasslineVisible);
+  const snapBlockMelodyToScale = useStore((s) => s.snapBlockMelodyToScale);
+  const snapBlockBasslineToScale = useStore((s) => s.snapBlockBasslineToScale);
   const setKey = useStore((s) => s.setKey);
   const setBlockProps = useStore((s) => s.setBlockProps);
   const undo = useStore((s) => s.undo);
@@ -113,7 +171,8 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
   const meter = block?.meter ?? song.meter;
   const blockBars = block ? Math.max(4, Math.ceil(blockBeats(block) / Math.max(1, meter[0])) || 4) : 4;
 
-  const [mode, setMode] = useState<GenerationMode>("full");
+  const [scope, setScope] = useState<GenerationScope>("block");
+  const [selectedRoles, setSelectedRoles] = useState<TargetRoleId[]>(["chords", "melody", "bass", "drums"]);
   const [modelName, setModelName] = useState<AIGenModelName>("expressive_medium");
   const [genre, setGenre] = useState<string>("pop");
   const [stylePrompt, setStylePrompt] = useState<string>("Modern Pop Ballad, emotional, piano driven");
@@ -125,9 +184,23 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
   const [useVelocity, setUseVelocity] = useState<boolean>(true);
   const [useMicrotiming, setUseMicrotiming] = useState<boolean>(true);
 
+  const [harmonicStrictness, setHarmonicStrictness] = useState<HarmonicStrictness>("balanced");
+  const [autoRepair, setAutoRepair] = useState<boolean>(true);
+  const [usePerTrackDensity, setUsePerTrackDensity] = useState<boolean>(false);
+  const [perTrackDensity, setPerTrackDensity] = useState<Record<TargetRoleId, number>>({
+    chords: 5,
+    melody: 5,
+    bass: 4,
+    drums: 6,
+  });
+  const [topP, setTopP] = useState<number>(0.92);
+  const [numCandidates, setNumCandidates] = useState<number>(1);
+  const [useRemix, setUseRemix] = useState<boolean>(false);
+  const [remixStrength, setRemixStrength] = useState<number>(0.5);
+  const [seedInput, setSeedInput] = useState<string>("");
+
   const [inpaintStartBar, setInpaintStartBar] = useState<number>(1);
   const [inpaintEndBar, setInpaintEndBar] = useState<number>(Math.min(2, blockBars));
-  const [inpaintRoles, setInpaintRoles] = useState<TrackRole[]>(["chords", "melody"]);
 
   const [activeServerUrl, setActiveServerUrl] = useState<string>(serverUrl);
   const [health, setHealth] = useState<AIHealthStatus | null>(null);
@@ -145,6 +218,7 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [plan, setPlan] = useState<TheoreticalPlan | null>(null);
   const [result, setResult] = useState<GenerationResult | null>(null);
+  const [offlineReport, setOfflineReport] = useState<ValidationReport | null>(null);
   const [appliedCount, setAppliedCount] = useState<number>(0);
 
   const closeBtnRef = useRef<HTMLButtonElement>(null);
@@ -152,6 +226,7 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
   const mountedRef = useRef(true);
   const healthSeqRef = useRef(0);
   const skillSeedRef = useRef(1);
+  const lastVariationSeedRef = useRef(100);
   const modelManuallyChosenRef = useRef(false);
   useEffect(() => {
     onCloseRef.current = onClose;
@@ -406,50 +481,96 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
     }
   };
 
-  const toggleInpaintRole = (role: TrackRole) => {
-    setInpaintRoles((prev) => {
-      if (prev.includes(role)) {
-        const next = prev.filter((r) => r !== role);
-        return next.length ? next : prev;
-      }
-      return [...prev, role];
+  type GenerateOverrides = {
+    scopeOverride?: GenerationScope;
+    rolesOverride?: TargetRoleId[];
+    inpaintStartOverride?: number;
+    inpaintEndOverride?: number;
+    seedOverride?: number;
+  };
+
+  const toggleRole = (role: TargetRoleId) => {
+    setSelectedRoles((prev) => {
+      const next = new Set(prev);
+      if (next.has(role)) next.delete(role);
+      else next.add(role);
+      return ROLE_OPTIONS.map((r) => r.id).filter((id) => next.has(id));
     });
   };
 
-  const buildSkillOptions = (): AIGenerationOptions => ({
-    mode,
-    modelName,
-    genre,
-    stylePrompt,
-    bars,
-    density,
-    polyphony,
-    noteDuration,
-    temperature,
-    useVelocity,
-    useMicrotiming,
-    inpaintRange:
-      mode === "inpaint"
-        ? {
-            startBar: Math.max(0, inpaintStartBar - 1),
-            endBar: Math.max(inpaintStartBar, Math.min(bars, inpaintEndBar)),
-            roles: inpaintRoles,
-          }
-        : undefined,
-  });
+  const applyRolePreset = (roles: readonly TargetRoleId[]) => {
+    setSelectedRoles([...roles]);
+  };
 
-  const buildCurrentRequest = () => {
+  const parsedUserSeed = (): number | null => {
+    const raw = seedInput.trim();
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? Math.trunc(n) : null;
+  };
+
+  const buildSkillOptions = (overrides?: GenerateOverrides): AIGenerationOptions => {
+    const effectiveScope = overrides?.scopeOverride ?? scope;
+    const effectiveRoles = overrides?.rolesOverride ?? selectedRoles;
+    const effectiveMode = resolveGenerationMode(effectiveScope, effectiveRoles);
+    const startBar1 = overrides?.inpaintStartOverride ?? inpaintStartBar;
+    const endBar1 = overrides?.inpaintEndOverride ?? inpaintEndBar;
+    const startBar0 = Math.max(0, startBar1 - 1);
+    const endBar0 = Math.max(startBar0 + 1, Math.min(bars, endBar1));
+    const seed =
+      overrides?.seedOverride !== undefined ? overrides.seedOverride : parsedUserSeed();
+
+    return {
+      mode: effectiveMode,
+      modelName,
+      genre,
+      stylePrompt,
+      bars,
+      density,
+      polyphony,
+      noteDuration,
+      temperature,
+      useVelocity,
+      useMicrotiming,
+      seed,
+      targetRoles: [...effectiveRoles],
+      includeDrums: effectiveRoles.includes("drums"),
+      includeBass: effectiveRoles.includes("bass"),
+      harmonicStrictness,
+      topP,
+      numCandidates,
+      autoRepair,
+      remixStrength: useRemix ? remixStrength : null,
+      perTrackDensity: usePerTrackDensity ? { ...perTrackDensity } : undefined,
+      inpaintRange:
+        effectiveScope === "inpaint"
+          ? {
+              startBar: startBar0,
+              endBar: endBar0,
+              roles: [...effectiveRoles],
+            }
+          : undefined,
+    };
+  };
+
+  const blockWithEditTracks = () => {
     if (!block) throw new Error("Nenhum bloco selecionado.");
+    return {
+      ...block,
+      chords: editChords,
+      melody: editMelody,
+      drums: editDrums,
+      bassline: editBassline,
+    };
+  };
+
+  const buildCurrentRequest = (overrides?: GenerateOverrides) => {
     return buildGenerationRequest({
-      block: {
-        ...block,
-        chords: editChords,
-        melody: editMelody,
-      },
+      block: blockWithEditTracks(),
       song,
       tonic,
       scaleId,
-      options: buildSkillOptions(),
+      options: buildSkillOptions(overrides),
     });
   };
 
@@ -462,11 +583,7 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
     setStatusMsg(null);
     if (healthState === "offline") {
       const theoreticalPlan = buildOfflineSkillPlan({
-        block: {
-          ...block,
-          chords: editChords,
-          melody: editMelody,
-        },
+        block: blockWithEditTracks(),
         song,
         tonic,
         scaleId,
@@ -488,11 +605,7 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
       if (!mountedRef.current) return;
       if (err instanceof AIServerError && err.status === 0) {
         const theoreticalPlan = buildOfflineSkillPlan({
-          block: {
-            ...block,
-            chords: editChords,
-            melody: editMelody,
-          },
+          block: blockWithEditTracks(),
           song,
           tonic,
           scaleId,
@@ -511,35 +624,53 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
     }
   };
 
-  const handleSkillGenerate = () => {
+  const formatPatchSummary = (patch: {
+    chords?: unknown[];
+    melody?: unknown[];
+    drums?: unknown[];
+    bassline?: unknown[];
+    bassInstrument?: string;
+  }) => {
+    const parts: string[] = [];
+    if (patch.chords) parts.push(`${patch.chords.length} acorde(s)`);
+    if (patch.melody) parts.push(`${patch.melody.length} nota(s) de melodia`);
+    if (patch.drums) parts.push(`${patch.drums.length} hit(s) de bateria`);
+    if (patch.bassline) parts.push(`${patch.bassline.length} nota(s) de bassline`);
+    else if (patch.bassInstrument) parts.push("camada de baixo");
+    return parts;
+  };
+
+  const handleSkillGenerate = (overrides?: GenerateOverrides) => {
     if (!block) return;
+    const effectiveRoles = overrides?.rolesOverride ?? selectedRoles;
+    if (effectiveRoles.length === 0) {
+      setErrorMsg("Selecione ao menos uma faixa para gerar.");
+      return;
+    }
     setErrorMsg(null);
     setStatusMsg(null);
     setLoadingAction("generate");
     try {
-      const seed = skillSeedRef.current++;
-      const { plan: skillPlan, patch } = generateOfflineSkillPatch({
-        block: {
-          ...block,
-          chords: editChords,
-          melody: editMelody,
-        },
+      const opts = buildSkillOptions(overrides);
+      const seed = opts.seed ?? skillSeedRef.current++;
+      const { plan: skillPlan, patch, validationReport } = generateOfflineSkillPatch({
+        block: blockWithEditTracks(),
         song,
         tonic,
         scaleId,
-        options: { ...buildSkillOptions(), seed },
+        options: { ...opts, seed },
         melodyGridBeats: gridBeats(melodyGrid, meter),
       });
 
       setResult(null);
+      setOfflineReport(validationReport);
       setPlan(skillPlan);
       applyAIGeneration(patch);
+      if (patch.drums?.length) setDrumsVisible(true);
+      if (patch.bassline?.length) setBasslineVisible(true);
       setAppliedCount((c) => c + 1);
 
-      const parts: string[] = [];
-      if (patch.chords) parts.push(`${patch.chords.length} acorde(s)`);
-      if (patch.melody) parts.push(`${patch.melody.length} nota(s) de melodia`);
-      if (patch.bassInstrument) parts.push("camada de baixo");
+      const parts = formatPatchSummary(patch);
       setStatusMsg(
         parts.length
           ? `Aplicado ao bloco "${block.name}" via Skill music-composition (sem IA): ${parts.join(", ")}.`
@@ -552,24 +683,35 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
     }
   };
 
-  const handleGenerate = async () => {
+  const handleGenerate = async (overrides?: GenerateOverrides) => {
     if (!block) return;
+    const effectiveScope = overrides?.scopeOverride ?? scope;
+    const effectiveRoles = overrides?.rolesOverride ?? selectedRoles;
+    if (effectiveRoles.length === 0) {
+      setErrorMsg("Selecione ao menos uma faixa para gerar.");
+      return;
+    }
+    const effectiveMode = resolveGenerationMode(effectiveScope, effectiveRoles);
+    const startBar1 = overrides?.inpaintStartOverride ?? inpaintStartBar;
+    const endBar1 = overrides?.inpaintEndOverride ?? inpaintEndBar;
     const targetBlockId = block.id;
     const targetBlockName = block.name;
     setErrorMsg(null);
     setStatusMsg(null);
     setLoadingAction("generate");
     try {
-      const req = buildCurrentRequest();
+      const req = buildCurrentRequest(overrides);
       const client = createMusicAIClient(activeServerUrl, fetchImpl);
-      const res = mode === "inpaint" ? await client.inpaint(req) : await client.generate(req);
+      const res = effectiveScope === "inpaint" ? await client.inpaint(req) : await client.generate(req);
       if (!mountedRef.current) return;
       if (!res.success) {
         setErrorMsg(res.message || "Falha na geração MIDI-GPT.");
+        setOfflineReport(null);
         setResult(res);
         return;
       }
 
+      setOfflineReport(null);
       setResult(res);
       if (res.theoretical_plan) setPlan(res.theoretical_plan);
 
@@ -579,23 +721,41 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
       }
 
       const ctx = effectiveKey ? scaleContext(effectiveKey.tonic, effectiveKey.scaleId) : null;
+      const startBar0 = Math.max(0, startBar1 - 1);
+      const endBar0 = Math.max(startBar0 + 1, Math.min(bars, endBar1));
       const patch = generationResultToBlockPatch(res, {
-        mode,
+        mode: effectiveMode,
         meter,
         scaleCtx: ctx,
         melodyGrid: gridBeats(melodyGrid, meter),
+        drumsGrid: gridBeats(drumsGrid, meter),
+        bassGrid: gridBeats(basslineGrid, meter),
         currentBassInstrument: block.bassInstrument,
-        inpaintRoles,
+        currentDrumsInstrument: block.drumsInstrument,
+        requestedRoles: [...effectiveRoles],
+        targetRoles: [...effectiveRoles],
+        includeDrums: effectiveRoles.includes("drums"),
+        includeBass: effectiveRoles.includes("bass"),
+        inpaintRoles: effectiveScope === "inpaint" ? [...effectiveRoles] : undefined,
+        inpaintRange:
+          effectiveScope === "inpaint"
+            ? {
+                startBar: startBar0,
+                endBar: endBar0,
+                roles: [...effectiveRoles],
+              }
+            : undefined,
+        existingBassline: editBassline,
+        existingDrums: editDrums,
         syncKey: tonic === null && !block.key,
       });
 
       applyAIGeneration(patch);
+      if (patch.drums?.length) setDrumsVisible(true);
+      if (patch.bassline?.length) setBasslineVisible(true);
       setAppliedCount((c) => c + 1);
 
-      const parts: string[] = [];
-      if (patch.chords) parts.push(`${patch.chords.length} acorde(s)`);
-      if (patch.melody) parts.push(`${patch.melody.length} nota(s) de melodia`);
-      if (patch.bassInstrument) parts.push("camada de baixo");
+      const parts = formatPatchSummary(patch);
       setStatusMsg(
         parts.length
           ? `Aplicado ao bloco "${targetBlockName}": ${parts.join(", ")} (${res.generation_time_sec.toFixed(2)}s).`
@@ -607,6 +767,75 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
     } finally {
       if (mountedRef.current) setLoadingAction(null);
     }
+  };
+
+  const handleRedoWeakBars = () => {
+    const report = result?.validation_report ?? offlineReport;
+    if (!report) return;
+    const weakBars0 = Array.from(
+      new Set([...(report.failed_bars ?? []), ...(report.out_of_scale_bars ?? [])]),
+    ).sort((a, b) => a - b);
+    if (weakBars0.length === 0) return;
+
+    const minBar1 = Math.max(1, Math.min(bars, weakBars0[0] + 1));
+    const maxBar1 = Math.max(minBar1, Math.min(bars, weakBars0[weakBars0.length - 1] + 1));
+    const failedTargets = (report.failed_roles ?? []).filter(
+      (r): r is TargetRoleId => r === "chords" || r === "melody" || r === "bass" || r === "drums",
+    );
+    const intersectedTargets =
+      selectedRoles.length > 0
+        ? failedTargets.filter((r) => selectedRoles.includes(r))
+        : failedTargets;
+    const rolesToRedo: TargetRoleId[] =
+      intersectedTargets.length > 0
+        ? intersectedTargets
+        : selectedRoles.length > 0
+          ? selectedRoles
+          : ["melody"];
+
+    setScope("inpaint");
+    setInpaintStartBar(minBar1);
+    setInpaintEndBar(maxBar1);
+    if (selectedRoles.length === 0) setSelectedRoles(rolesToRedo);
+
+    const overrides: GenerateOverrides = {
+      scopeOverride: "inpaint",
+      rolesOverride: rolesToRedo,
+      inpaintStartOverride: minBar1,
+      inpaintEndOverride: maxBar1,
+    };
+
+    if (healthState === "online" && installedModelNames(health).includes(modelName)) {
+      void handleGenerate(overrides);
+    } else {
+      handleSkillGenerate(overrides);
+    }
+  };
+
+  const handleNewVariation = () => {
+    if (selectedRoles.length === 0) return;
+    const currentSeed = parsedUserSeed() ?? lastVariationSeedRef.current;
+    const nextSeed = nextVariationSeed(currentSeed);
+    lastVariationSeedRef.current = nextSeed;
+    if (seedInput.trim() !== "") {
+      setSeedInput(String(nextSeed));
+    }
+
+    if (healthState === "online" && installedModelNames(health).includes(modelName)) {
+      void handleGenerate({ seedOverride: nextSeed });
+    } else {
+      handleSkillGenerate({ seedOverride: nextSeed });
+    }
+  };
+
+  const handleSnapToScale = () => {
+    if (!block) return;
+    const hadMelody = editMelody.length > 0;
+    const hadBass = editBassline.length > 0;
+    if (!hadMelody && !hadBass) return;
+    if (hadMelody) snapBlockMelodyToScale();
+    if (hadBass) snapBlockBasslineToScale();
+    setStatusMsg("Notas ajustadas à escala ativa (Ctrl+Z para desfazer).");
   };
 
   const handleApplyPlanChords = () => {
@@ -639,6 +868,21 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
 
   const nonRestChordCount = editChords.filter((c) => !isRest(c)).length;
   const barOptions = Array.from(new Set([4, 8, 12, 16, blockBars])).sort((a, b) => a - b);
+  const noRolesSelected = selectedRoles.length === 0;
+  const activeValidationReport = result?.validation_report ?? offlineReport;
+  const activeModelUsed = result?.model_used ?? (offlineReport ? "skill-music-composition" : "");
+  const weakBars0 = activeValidationReport
+    ? Array.from(
+        new Set([
+          ...(activeValidationReport.failed_bars ?? []),
+          ...(activeValidationReport.out_of_scale_bars ?? []),
+        ]),
+      ).sort((a, b) => a - b)
+    : [];
+  const metricEntries = activeValidationReport?.metrics_by_role
+    ? Object.entries(activeValidationReport.metrics_by_role)
+    : [];
+  const canSnapToScale = Boolean(block && (editMelody.length > 0 || editBassline.length > 0));
 
   return createPortal(
     <div className="modal-backdrop" data-popover-owner="topbar" onClick={onClose}>
@@ -657,7 +901,7 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
               {tonic === null && !block?.key
                 ? "Sem tônica (padrão 8B / C Maior)"
                 : keyLabel(effectiveTonic, effectiveScale, accidentals)}{" "}
-              · {nonRestChordCount} acorde(s) · {editMelody.length} nota(s) na melodia
+              · {nonRestChordCount} acorde(s) · {editMelody.length} mel. · {editDrums.length} bat. · {editBassline.length} baixo
             </p>
           </div>
           <button
@@ -854,27 +1098,72 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
           </div>
         </section>
 
-        <section className="ai-section" aria-label="Modo de geração">
-          <div className="ai-modes" role="radiogroup" aria-label="Modo de geração IA">
-            {MODE_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                role="radio"
-                aria-checked={mode === opt.id}
-                className={`ai-mode-btn ${mode === opt.id ? "active" : ""}`}
-                onClick={() => setMode(opt.id)}
-              >
-                <span>{opt.label}</span>
-              </button>
+        <section className="ai-section ai-target-section" aria-label="O que gerar">
+          <div className="ai-target-header">
+            <span className="small muted">O que gerar:</span>
+            <div className="ai-role-shortcuts" role="group" aria-label="Atalhos de faixas">
+              {ROLE_PRESETS.map((preset) => {
+                const isActive = sameRoleSet(selectedRoles, preset.roles);
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={`chip ${isActive ? "active" : ""}`}
+                    aria-pressed={isActive}
+                    onClick={() => applyRolePreset(preset.roles)}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="ai-role-checkboxes" role="group" aria-label="Faixas alvo">
+            {ROLE_OPTIONS.map((r) => (
+              <label key={r.id} className="check small ai-role-check">
+                <input
+                  type="checkbox"
+                  checked={selectedRoles.includes(r.id)}
+                  onChange={() => toggleRole(r.id)}
+                />
+                {r.label}
+              </label>
             ))}
           </div>
-          <p className="muted small ai-mode-desc">
-            {MODE_OPTIONS.find((m) => m.id === mode)?.desc}
-          </p>
+
+          <div className="ai-scope-row">
+            <span className="small muted">Escopo:</span>
+            <div className="segmented small" role="radiogroup" aria-label="Escopo da geração">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={scope === "block"}
+                className={scope === "block" ? "on" : ""}
+                onClick={() => setScope("block")}
+              >
+                Bloco inteiro
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={scope === "inpaint"}
+                className={scope === "inpaint" ? "on" : ""}
+                onClick={() => setScope("inpaint")}
+              >
+                Compassos específicos (Inpainting)
+              </button>
+            </div>
+          </div>
+
+          {noRolesSelected && (
+            <div className="ai-alert warn-box small" role="status">
+              Selecione ao menos uma faixa (Harmonia, Melodia, Bassline ou Bateria) para gerar.
+            </div>
+          )}
         </section>
 
-        {mode === "inpaint" && (
+        {scope === "inpaint" && (
           <section className="ai-inpaint-box" aria-label="Intervalo de inpainting">
             <label className="field small">
               <span>Compasso inicial</span>
@@ -900,25 +1189,46 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
                 max={bars}
                 value={inpaintEndBar}
                 onChange={(e) =>
-                  setInpaintEndBar(Math.max(inpaintStartBar, Math.min(bars, Number(e.target.value) || inpaintStartBar)))
+                  setInpaintEndBar(
+                    Math.max(inpaintStartBar, Math.min(bars, Number(e.target.value) || inpaintStartBar)),
+                  )
                 }
               />
             </label>
-            <div className="ai-inpaint-roles">
-              <span className="small muted">Faixas:</span>
-              {(["chords", "melody", "bass"] as const).map((r) => (
-                <label key={r} className="check small">
-                  <input
-                    type="checkbox"
-                    checked={inpaintRoles.includes(r)}
-                    onChange={() => toggleInpaintRole(r)}
-                  />
-                  {r === "chords" ? "Acordes" : r === "melody" ? "Melodia" : "Baixo"}
-                </label>
-              ))}
-            </div>
+            <span className="small muted">
+              Aplicando inpainting nas faixas marcadas acima ({selectedRoles.length}).
+            </span>
           </section>
         )}
+
+        <section className="ai-quality-bar" aria-label="Controles de qualidade harmônica">
+          <div className="ai-strictness-wrap">
+            <span className="small muted">Rigor Harmônico:</span>
+            <div className="segmented small" role="group" aria-label="Rigor Harmônico">
+              {STRICTNESS_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={harmonicStrictness === opt.id}
+                  className={harmonicStrictness === opt.id ? "on" : ""}
+                  title={opt.hint}
+                  onClick={() => setHarmonicStrictness(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <label className="check small">
+            <input
+              type="checkbox"
+              checked={autoRepair}
+              onChange={(e) => setAutoRepair(e.target.checked)}
+            />
+            Auto-verificar e corrigir com Skill music-composition
+          </label>
+        </section>
 
         <section className="ai-controls-grid" aria-label="Parâmetros do MIDI-GPT">
           <label className="field small">
@@ -1075,6 +1385,114 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
           <span className="muted small ai-model-hint">{AI_MODEL_LABELS[modelName].hint}</span>
         </div>
 
+        <details className="ai-advanced">
+          <summary className="small">Avançado / Por Pista</summary>
+          <div className="ai-advanced-body">
+            <div className="ai-per-track-header">
+              <label className="check small">
+                <input
+                  type="checkbox"
+                  checked={usePerTrackDensity}
+                  onChange={(e) => setUsePerTrackDensity(e.target.checked)}
+                />
+                Usar densidade por pista
+              </label>
+            </div>
+
+            <div className="ai-per-track-grid">
+              {ROLE_OPTIONS.map((r) => (
+                <label key={r.id} className="ai-slider small">
+                  <span className="ai-slider-head">
+                    <span>Densidade {r.shortLabel}</span>
+                    <strong className="mono">{perTrackDensity[r.id]}</strong>
+                  </span>
+                  <input
+                    type="range"
+                    aria-label={`Densidade ${r.shortLabel}`}
+                    min={1}
+                    max={10}
+                    step={1}
+                    disabled={!usePerTrackDensity}
+                    value={perTrackDensity[r.id]}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setPerTrackDensity((prev) => ({ ...prev, [r.id]: val }));
+                    }}
+                  />
+                </label>
+              ))}
+            </div>
+
+            <div className="ai-advanced-params">
+              <label className="ai-slider small">
+                <span className="ai-slider-head">
+                  <span>Top-P</span>
+                  <strong className="mono">{topP.toFixed(2)}</strong>
+                </span>
+                <input
+                  type="range"
+                  aria-label="Top-P"
+                  min={0.5}
+                  max={1.0}
+                  step={0.02}
+                  value={topP}
+                  onChange={(e) => setTopP(Number(e.target.value))}
+                />
+              </label>
+
+              <label className="field small">
+                <span>Candidatos (Best-of-N)</span>
+                <select
+                  aria-label="Candidatos (Best-of-N)"
+                  value={numCandidates}
+                  onChange={(e) => setNumCandidates(Number(e.target.value) || 1)}
+                >
+                  {[1, 2, 3, 4].map((n) => (
+                    <option key={n} value={n}>
+                      {n} {n === 1 ? "candidato" : "candidatos"}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <div className="ai-remix-box">
+                <label className="check small">
+                  <input
+                    type="checkbox"
+                    checked={useRemix}
+                    onChange={(e) => setUseRemix(e.target.checked)}
+                  />
+                  Força do Remix
+                </label>
+                <div className="ai-remix-slider">
+                  <input
+                    type="range"
+                    aria-label="Força do Remix"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    disabled={!useRemix}
+                    value={remixStrength}
+                    onChange={(e) => setRemixStrength(Number(e.target.value))}
+                  />
+                  <span className="mono small">{useRemix ? remixStrength.toFixed(2) : "Desativado"}</span>
+                </div>
+              </div>
+
+              <label className="field small">
+                <span>Seed opcional</span>
+                <input
+                  type="number"
+                  aria-label="Seed"
+                  placeholder="Aleatória"
+                  value={seedInput}
+                  onChange={(e) => setSeedInput(e.target.value)}
+                />
+              </label>
+            </div>
+          </div>
+        </details>
+
         <div className="ai-actions">
           <button
             type="button"
@@ -1088,8 +1506,8 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
             <button
               type="button"
               className="btn primary"
-              onClick={handleSkillGenerate}
-              disabled={loadingAction !== null || serverAction !== null || !block}
+              onClick={() => handleSkillGenerate()}
+              disabled={loadingAction !== null || serverAction !== null || !block || noRolesSelected}
             >
               {loadingAction === "generate" ? "Gerando..." : "🎼 Gerar via Skill (sem IA)"}
             </button>
@@ -1103,13 +1521,16 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
                   loadingAction !== null ||
                   serverAction !== null ||
                   !block ||
+                  noRolesSelected ||
                   healthState !== "online" ||
                   !isSelectedModelInstalled
                 }
                 title={
-                  healthState === "online" && !isSelectedModelInstalled
-                    ? "Baixe os pesos do modelo no Hugging Face para habilitar o MIDI-GPT"
-                    : undefined
+                  noRolesSelected
+                    ? "Selecione ao menos uma faixa para gerar"
+                    : healthState === "online" && !isSelectedModelInstalled
+                      ? "Baixe os pesos do modelo no Hugging Face para habilitar o MIDI-GPT"
+                      : undefined
                 }
               >
                 {loadingAction === "generate" ? "Gerando..." : "✨ Gerar com MIDI-GPT"}
@@ -1118,8 +1539,8 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
                 <button
                   type="button"
                   className="btn"
-                  onClick={handleSkillGenerate}
-                  disabled={loadingAction !== null || serverAction !== null || !block}
+                  onClick={() => handleSkillGenerate()}
+                  disabled={loadingAction !== null || serverAction !== null || !block || noRolesSelected}
                 >
                   🎼 Gerar via Skill (sem IA)
                 </button>
@@ -1150,7 +1571,7 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
           </div>
         )}
 
-        {(plan || result?.validation_report) && (
+        {(plan || activeValidationReport) && (
           <section className="ai-result-card" aria-label="Plano teórico e validação">
             {plan && (
               <div className="ai-plan-block">
@@ -1185,18 +1606,107 @@ export function AIPanel({ onClose, serverUrl = DEFAULT_AI_SERVER_URL, fetchImpl 
               </div>
             )}
 
-            {result?.validation_report && (
-              <div className="ai-validation-row small">
-                <span className={result.validation_report.is_valid ? "ok-text" : "warn"}>
-                  {result.validation_report.is_valid ? "✓ Validação harmônica aprovada" : "⚠ Atenção na validação"}
-                </span>
-                <span className="mono muted">
-                  Escala: {Math.round(result.validation_report.scale_adherence * 100)}%
-                </span>
-                <span className="mono muted">
-                  Voice-leading: {Math.round(result.validation_report.voice_leading_score * 100)}%
-                </span>
-                <span className="mono muted">Modelo: {result.model_used}</span>
+            {activeValidationReport && (
+              <div className="ai-validation-card" aria-label="Diagnóstico pós-geração">
+                <div className="ai-validation-row small">
+                  <span className={activeValidationReport.is_valid ? "ok-text" : "warn"}>
+                    {activeValidationReport.is_valid
+                      ? "✓ Validação harmônica aprovada"
+                      : "⚠ Atenção na validação"}
+                  </span>
+                  {activeValidationReport.overall_score !== undefined && (
+                    <span className="mono">
+                      Score: {formatScorePct(activeValidationReport.overall_score)}%
+                    </span>
+                  )}
+                  <span className="mono muted">
+                    Escala: {formatScorePct(activeValidationReport.scale_adherence)}%
+                  </span>
+                  <span className="mono muted">
+                    Voice-leading: {formatScorePct(activeValidationReport.voice_leading_score)}%
+                  </span>
+                  {activeModelUsed && <span className="mono muted">Modelo: {activeModelUsed}</span>}
+                  {activeValidationReport.candidates_evaluated !== undefined &&
+                    activeValidationReport.candidates_evaluated > 1 && (
+                      <span className="mono muted">
+                        Best-of-{activeValidationReport.candidates_evaluated}
+                      </span>
+                    )}
+                </div>
+
+                {activeValidationReport.repair_applied && (
+                  <div className="ai-repair-badge small">
+                    ✓ Auto-reparo aplicado
+                    {activeValidationReport.repair_summary
+                      ? `: ${activeValidationReport.repair_summary}`
+                      : ""}
+                  </div>
+                )}
+
+                {metricEntries.length > 0 && (
+                  <div className="ai-role-metrics" aria-label="Métricas por pista">
+                    {metricEntries.map(([role, score]) => (
+                      <span key={role} className="ai-role-metric-badge mono">
+                        {ROLE_SHORT_LABELS[role] ?? role}: {formatScorePct(score)}%
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {weakBars0.length > 0 && (
+                  <div className="ai-weak-bars small" role="status">
+                    <span>
+                      Compassos fracos: <strong className="mono">{weakBars0.map((b) => b + 1).join(", ")}</strong>
+                    </span>
+                  </div>
+                )}
+
+                {activeValidationReport.warnings.length > 0 && (
+                  <ul className="ai-report-list warn small" aria-label="Avisos da validação">
+                    {activeValidationReport.warnings.map((w, idx) => (
+                      <li key={`warn-${idx}`}>{w}</li>
+                    ))}
+                  </ul>
+                )}
+
+                {(activeValidationReport.suggestions?.length ?? 0) > 0 && (
+                  <ul className="ai-report-list suggestions small" aria-label="Sugestões da skill">
+                    {activeValidationReport.suggestions!.map((s, idx) => (
+                      <li key={`sug-${idx}`}>{s}</li>
+                    ))}
+                  </ul>
+                )}
+
+                <div className="ai-post-actions">
+                  {weakBars0.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={handleRedoWeakBars}
+                      disabled={loadingAction !== null || serverAction !== null || !block}
+                    >
+                      🔧 Refazer compassos fracos
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={handleNewVariation}
+                    disabled={loadingAction !== null || serverAction !== null || !block || noRolesSelected}
+                  >
+                    ✨ Nova variação
+                  </button>
+                  {canSnapToScale && (
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={handleSnapToScale}
+                      disabled={loadingAction !== null}
+                    >
+                      ⚠ Ajustar notas à escala
+                    </button>
+                  )}
+                </div>
               </div>
             )}
           </section>

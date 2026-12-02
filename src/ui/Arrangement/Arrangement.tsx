@@ -1,20 +1,76 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useImperativeHandle, useRef, useState } from "react";
 import { BLOCK_COLORS } from "../../core/song";
 import { TEMPLATES, type TemplateId } from "../../core/templates";
 import { arrangementLayout, blockUsage, keyLabel } from "../../core/view";
 import { useStore } from "../../state/store";
+import { DEFAULT_PX_PER_BEAT, LANE_GUTTER_PX } from "../Melody/timelineLayout";
 import { barTicks } from "./barTicks";
+
+export interface ArrangementProps {
+  extra?: React.ReactNode;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
+  pxPerBeat?: number;
+  basePxPerBeat?: number;
+  timelineFit?: boolean;
+  leftGutter?: boolean;
+  scrollRef?: React.RefObject<HTMLDivElement | null>;
+  onScrollSync?: (scrollLeft: number) => void;
+  onMoveUp?: () => void;
+  onMoveDown?: () => void;
+  canMoveUp?: boolean;
+  canMoveDown?: boolean;
+}
+
+function renderOrderButtons(
+  onMoveUp?: () => void,
+  onMoveDown?: () => void,
+  canMoveUp = false,
+  canMoveDown = false,
+) {
+  if (!onMoveUp && !onMoveDown) return null;
+  return (
+    <span className="track-order-btns" role="group" aria-label="Reordenar pista Arranjo">
+      <button
+        type="button"
+        className="icon-btn tiny track-order-btn"
+        aria-label="Mover Arranjo para cima"
+        title="Mover Arranjo para cima"
+        disabled={!canMoveUp || !onMoveUp}
+        onClick={onMoveUp}
+      >
+        ▲
+      </button>
+      <button
+        type="button"
+        className="icon-btn tiny track-order-btn"
+        aria-label="Mover Arranjo para baixo"
+        title="Mover Arranjo para baixo"
+        disabled={!canMoveDown || !onMoveDown}
+        onClick={onMoveDown}
+      >
+        ▼
+      </button>
+    </span>
+  );
+}
 
 /** `extra`: controles do contêiner (ex.: compactar o painel) no fim do cabeçalho. */
 export function Arrangement({
   extra,
   collapsed,
   onToggleCollapse,
-}: {
-  extra?: React.ReactNode;
-  collapsed?: boolean;
-  onToggleCollapse?: () => void;
-} = {}) {
+  pxPerBeat,
+  basePxPerBeat: _basePxPerBeat,
+  timelineFit = false,
+  leftGutter = false,
+  scrollRef,
+  onScrollSync,
+  onMoveUp,
+  onMoveDown,
+  canMoveUp = false,
+  canMoveDown = false,
+}: ArrangementProps = {}) {
   const song = useStore((s) => s.song);
   const selected = useStore((s) => s.selectedItem);
   const playhead = useStore((s) => s.playhead);
@@ -28,7 +84,10 @@ export function Arrangement({
   const [confirmTemplate, setConfirmTemplate] = useState<TemplateId | null>(null);
   const [announce, setAnnounce] = useState("");
   const laneRef = useRef<HTMLDivElement>(null);
+  const localScrollRef = useRef<HTMLDivElement | null>(null);
   const pendingFocus = useRef<string | null>(null);
+
+  useImperativeHandle(scrollRef, () => localScrollRef.current as HTMLDivElement);
 
   // Refoca o card (pelo id da instância) depois que mover re-renderizou a lista.
   useEffect(() => {
@@ -47,10 +106,13 @@ export function Arrangement({
   const { entries: items, end: bar } = arrangementLayout(song);
   const selectedEntry = items[selected] ?? items[0] ?? null;
   const activeBlock = selectedEntry?.block ?? null;
+  const isZoomed = !timelineFit && pxPerBeat !== undefined && pxPerBeat > DEFAULT_PX_PER_BEAT;
+  const zoomRatio = isZoomed ? pxPerBeat / DEFAULT_PX_PER_BEAT : 1;
 
   return (
     <section className={`arrangement ${isCollapsed ? "panel-collapsed" : ""}`} aria-label="Arranjo">
       <div className="section-head">
+        {renderOrderButtons(onMoveUp, onMoveDown, canMoveUp, canMoveDown)}
         <button
           type="button"
           className="icon-btn tiny panel-collapse-btn"
@@ -101,7 +163,31 @@ export function Arrangement({
         {extra}
       </div>
       {!isCollapsed && (
-        <div className="lane" role="list" ref={laneRef}>
+        <div
+          className="arrangement-scroll"
+          ref={localScrollRef}
+          onScroll={(e) => onScrollSync?.(e.currentTarget.scrollLeft)}
+        >
+          <div
+            className="arrangement-inner"
+            style={
+              isZoomed
+                ? {
+                    width: leftGutter ? `calc(${zoomRatio * 100}% + ${LANE_GUTTER_PX}px)` : `${zoomRatio * 100}%`,
+                  }
+                : undefined
+            }
+          >
+            {isZoomed && leftGutter && (
+              <div
+                className="arrangement-gutter small muted"
+                style={{ width: `${LANE_GUTTER_PX}px` }}
+                aria-hidden="true"
+              >
+                Arranjo
+              </div>
+            )}
+            <div className="lane" role="list" ref={laneRef}>
         {items.map(({ item, i, block, bars, start }) =>
           block ? (
             <div
@@ -202,7 +288,9 @@ export function Arrangement({
         <button className="add-block" onClick={addBlock} aria-label="Novo bloco">
           +
         </button>
-      </div>
+            </div>
+          </div>
+        </div>
       )}
       {!isCollapsed && selectedEntry?.block && (
         <div

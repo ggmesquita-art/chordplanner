@@ -1,8 +1,24 @@
 // Módulo puro de mapeamento Camelot e conversão entre ChordPlanner e IA musical (PPQ = 480).
 // Sem dependências externas nem efeitos colaterais.
 
+import {
+  BASS_MAX_PITCH,
+  BASS_MIN_DURATION,
+  BASS_MIN_PITCH,
+  makeBassNote,
+  normalizeBassMonophonic,
+  type BassNote,
+} from "./bassline";
 import { makeChord, makeRest, isRest, type Chord } from "./chords";
 import type { ScaleContext } from "./diatonic";
+import {
+  DRUM_MAX_PITCH,
+  DRUM_MIN_DURATION,
+  DRUM_MIN_PITCH,
+  makeDrumNote,
+  normalizeDrums,
+  type DrumNote,
+} from "./drums";
 import { makeMelodyNote, normalizeMonophonic, type MelodyNote } from "./melody";
 import { chordSymbol, sameModifier } from "./modifiers";
 import { toAscii } from "./notation";
@@ -256,6 +272,144 @@ export function noteEventsToMelody(
   });
 
   return normalizeMonophonic(rawNotes);
+}
+
+/**
+ * Converte notas de bassline do ChordPlanner em eventos MIDI em ticks (PPQ = 480).
+ */
+export function basslineToNoteEvents(
+  notes: readonly BassNote[],
+  ppq = AI_PPQ,
+  meter: Meter = [4, 4],
+): AINoteEvent[] {
+  if (!notes || notes.length === 0) return [];
+  return notes.map((n) => {
+    const vel =
+      n.velocity !== undefined && Number.isFinite(n.velocity)
+        ? Math.max(1, Math.min(127, Math.round(n.velocity * 127)))
+        : 85;
+    const start = Math.max(0, Number.isFinite(n.start) ? n.start : 0);
+    const dur = Math.max(
+      BASS_MIN_DURATION,
+      Number.isFinite(n.duration) ? n.duration : BASS_MIN_DURATION,
+    );
+    const startTick = beatsToTicks(start, meter, ppq);
+    const endTick = Math.max(startTick + 1, beatsToTicks(start + dur, meter, ppq));
+    return {
+      pitch: Math.max(BASS_MIN_PITCH, Math.min(BASS_MAX_PITCH, Math.round(n.pitch))),
+      start_tick: startTick,
+      end_tick: endTick,
+      velocity: vel,
+    };
+  });
+}
+
+/**
+ * Converte eventos MIDI em ticks para BassNote[] (clamp 24..64, velocity 0.05..1, monofônico).
+ */
+export function noteEventsToBassline(
+  events: readonly AINoteEvent[],
+  ppq = AI_PPQ,
+  quantizeBeats = 0.25,
+  meter: Meter = [4, 4],
+): BassNote[] {
+  if (!events || events.length === 0) return [];
+  const step = Math.max(BASS_MIN_DURATION, quantizeBeats);
+
+  const rawNotes: BassNote[] = events.map((ev) => {
+    const rawStart = ticksToBeats(ev.start_tick, meter, ppq);
+    const rawEnd = ticksToBeats(ev.end_tick, meter, ppq);
+    const start = Math.max(0, Math.round(rawStart / step) * step);
+    const rawDur = Math.max(step, rawEnd - rawStart);
+    const duration = Math.max(step, Math.round(rawDur / step) * step);
+    const pitch = Math.max(
+      BASS_MIN_PITCH,
+      Math.min(BASS_MAX_PITCH, Math.round(Number.isFinite(ev.pitch) ? ev.pitch : 36)),
+    );
+    const vel =
+      ev.velocity !== undefined && Number.isFinite(ev.velocity)
+        ? Math.max(0.05, Math.min(1, Math.round((ev.velocity / 127) * 1000) / 1000))
+        : undefined;
+
+    return makeBassNote(
+      pitch,
+      Math.round(start * 10000) / 10000,
+      Math.round(duration * 10000) / 10000,
+      vel,
+    );
+  });
+
+  return normalizeBassMonophonic(rawNotes);
+}
+
+/**
+ * Converte hits de bateria GM do ChordPlanner em eventos MIDI em ticks (PPQ = 480).
+ */
+export function drumsToNoteEvents(
+  notes: readonly DrumNote[],
+  ppq = AI_PPQ,
+  meter: Meter = [4, 4],
+): AINoteEvent[] {
+  if (!notes || notes.length === 0) return [];
+  return notes.map((n) => {
+    const vel =
+      n.velocity !== undefined && Number.isFinite(n.velocity)
+        ? Math.max(1, Math.min(127, Math.round(n.velocity * 127)))
+        : 100;
+    const start = Math.max(0, Number.isFinite(n.start) ? n.start : 0);
+    const dur = Math.max(DRUM_MIN_DURATION, Number.isFinite(n.duration) ? n.duration : 0.25);
+    const startTick = beatsToTicks(start, meter, ppq);
+    const endTick = Math.max(startTick + 1, beatsToTicks(start + dur, meter, ppq));
+    return {
+      pitch: Math.max(DRUM_MIN_PITCH, Math.min(DRUM_MAX_PITCH, Math.round(n.pitch))),
+      start_tick: startTick,
+      end_tick: endTick,
+      velocity: vel,
+    };
+  });
+}
+
+/**
+ * Converte eventos MIDI em ticks para DrumNote[] preservando notas GM 35..81,
+ * duração em [0.125, 2], velocity em [0.05, 1] e polifonia simultânea.
+ */
+export function noteEventsToDrums(
+  events: readonly AINoteEvent[],
+  ppq = AI_PPQ,
+  quantizeBeats = 0.25,
+  meter: Meter = [4, 4],
+): DrumNote[] {
+  if (!events || events.length === 0) return [];
+  const step = Math.max(DRUM_MIN_DURATION, quantizeBeats);
+  const rawNotes: DrumNote[] = [];
+
+  for (const ev of events) {
+    const pitch = Math.round(ev.pitch);
+    if (!Number.isFinite(pitch) || pitch < DRUM_MIN_PITCH || pitch > DRUM_MAX_PITCH) {
+      continue;
+    }
+    const rawStart = ticksToBeats(ev.start_tick, meter, ppq);
+    const rawEnd = ticksToBeats(ev.end_tick, meter, ppq);
+    const start = Math.max(0, Math.round(rawStart / step) * step);
+    const rawDur = Math.max(DRUM_MIN_DURATION, rawEnd - rawStart);
+    const snappedDur = Math.round(rawDur / step) * step;
+    const duration = Math.max(DRUM_MIN_DURATION, Math.min(2, snappedDur || step));
+    const vel =
+      ev.velocity !== undefined && Number.isFinite(ev.velocity)
+        ? Math.max(0.05, Math.min(1, Math.round((ev.velocity / 127) * 1000) / 1000))
+        : undefined;
+
+    rawNotes.push(
+      makeDrumNote(
+        pitch,
+        Math.round(start * 10000) / 10000,
+        Math.round(duration * 10000) / 10000,
+        vel,
+      ),
+    );
+  }
+
+  return normalizeDrums(rawNotes);
 }
 
 /**

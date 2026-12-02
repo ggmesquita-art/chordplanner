@@ -69,11 +69,21 @@ export async function togglePlay() {
   const region = s.playScope === "region" ? selectRegion(s) : null;
   const only = s.playScope === "block" || s.playScope === "region" ? [s.selectedItem] : undefined;
   const expanded = region ? expandRegion(s.song, s.selectedItem, region.from, region.to) : expandArrangement(s.song, only);
-  if ((!expanded.events.length && !expanded.melodyEvents.length) || expanded.totalSec <= 0) return;
+  if (
+    (!expanded.events.length &&
+      !expanded.melodyEvents.length &&
+      !expanded.drumEvents.length &&
+      !expanded.bassEvents.length) ||
+    expanded.totalSec <= 0
+  ) {
+    return;
+  }
   s.setPlaying(true);
   const opts: PlayOptions = {
     channelFor: (blockId) => useStore.getState().song.blocks[blockId]?.midiChannel ?? useStore.getState().midi.channel,
     melodyChannelFor: (blockId) => useStore.getState().song.blocks[blockId]?.melodyMidiChannel ?? useStore.getState().midi.melodyChannel,
+    drumsChannelFor: (blockId) => useStore.getState().song.blocks[blockId]?.drumsMidiChannel ?? useStore.getState().midi.drumsChannel ?? 10,
+    bassChannelFor: (blockId) => useStore.getState().song.blocks[blockId]?.bassMidiChannel ?? useStore.getState().midi.bassChannel ?? 3,
     mixer: s.mixer,
     loop: s.loop,
     metronome: s.metronome,

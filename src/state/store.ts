@@ -7,8 +7,26 @@ import { isRest, makeChord, makeRest, newChordId, type Chord, type QualityId, ty
 import { hasInstrument } from "../audio/instruments";
 import { chordFits, scaleContext, tonicChord, type ScaleContext } from "../core/diatonic";
 import {
+  makeBassNote,
+  newBassNoteId,
+  normalizeBassMonophonic,
+  snapBasslineToScale,
+  transposeBassline,
+  upsertBassNote as upsertBassList,
+  type BassNote,
+} from "../core/bassline";
+import {
+  makeDrumNote,
+  newDrumNoteId,
+  normalizeDrums,
+  toggleDrumNote as toggleDrumNoteList,
+  upsertDrumNote as upsertDrumList,
+  type DrumNote,
+} from "../core/drums";
+import {
   makeMelodyNote,
   newMelodyNoteId,
+  normalizeMonophonic,
   shortestTransposeDelta,
   snapMelodyToScale,
   transposeMelody,
@@ -27,7 +45,11 @@ import { sanitizeContent, type SongContent } from "../export/json";
 import { CURRENT_VERSION } from "../export/migrate";
 import {
   DEFAULT_DOCK_PANELS,
+  DEFAULT_TIMELINE_ZOOM,
+  DEFAULT_TRACK_ORDER,
   repository,
+  sanitizeTimelineZoom,
+  sanitizeTrackOrder,
   type DockMode,
   type DockPanels,
   type RestrictionMode,
@@ -35,9 +57,10 @@ import {
   type Session,
   type Theme,
   type TopBarMode,
+  type TrackLaneId,
 } from "./repository";
 
-export { DEFAULT_DOCK_PANELS, DEFAULT_MIXER, type DockPanels, type MixerState, type TrackBus, type TrackMix };
+export { DEFAULT_DOCK_PANELS, DEFAULT_MIXER, DEFAULT_TRACK_ORDER, type DockPanels, type MixerState, type TrackBus, type TrackLaneId, type TrackMix };
 
 export type Playhead = { itemIndex: number; chordIndex: number; eventIndex: number } | null;
 
@@ -74,6 +97,10 @@ export const contentHash = (s: { song: Song; scaleId: string; tonic: number | nu
             ...(b.ending ? { ending: stripIds(b.ending) } : {}),
             ...(b.melody ? { melody: stripIds(b.melody) } : {}),
             ...(b.melodyEnding ? { melodyEnding: stripIds(b.melodyEnding) } : {}),
+            ...(b.drums ? { drums: stripIds(b.drums) } : {}),
+            ...(b.drumsEnding ? { drumsEnding: stripIds(b.drumsEnding) } : {}),
+            ...(b.bassline ? { bassline: stripIds(b.bassline) } : {}),
+            ...(b.basslineEnding ? { basslineEnding: stripIds(b.basslineEnding) } : {}),
           },
         ]),
       ),
@@ -120,6 +147,12 @@ type State = Omit<
   | "dockPanels"
   | "melodyCompact"
   | "timelineFit"
+  | "trackOrder"
+  | "drumsVisible"
+  | "basslineVisible"
+  | "drumsGrid"
+  | "basslineGrid"
+  | "timelineZoom"
 > & {
   theme: Theme;
   midi: MidiSettings;
@@ -129,6 +162,12 @@ type State = Omit<
   melodyVisible: boolean;
   melodyCompact: boolean;
   timelineFit: boolean;
+  trackOrder: TrackLaneId[];
+  drumsVisible: boolean;
+  basslineVisible: boolean;
+  drumsGrid: Grid;
+  basslineGrid: Grid;
+  timelineZoom: number;
   mixer: MixerState;
   showDegrees: boolean;
   soundOnHover: boolean;
@@ -147,6 +186,8 @@ type State = Omit<
   selectedItem: number;
   selectedChord: string | null;
   selectedMelodyNote: string | null;
+  selectedDrumNoteId: string | null;
+  selectedBassNoteId: string | null;
   past: Snapshot[];
   future: Snapshot[];
   playing: boolean;
@@ -179,9 +220,14 @@ type Actions = {
   setMelodyVisible: (v: boolean) => void;
   setMelodyCompact: (v: boolean) => void;
   setTimelineFit: (v: boolean) => void;
+  moveTrack: (id: TrackLaneId, dir: -1 | 1) => void;
+  setTrackOrder: (order: TrackLaneId[]) => void;
+  setTimelineZoom: (pxPerBeat: number) => void;
   setDockPanel: (panel: keyof DockPanels, expanded: boolean) => void;
   toggleDockPanel: (panel: keyof DockPanels) => void;
   selectMelodyNote: (id: string | null) => void;
+  selectDrumNote: (id: string | null) => void;
+  selectBassNote: (id: string | null) => void;
   setTrackMix: (track: TrackBus, patch: Partial<TrackMix>) => void;
   setShowDegrees: (v: boolean) => void;
   setSoundOnHover: (v: boolean) => void;
@@ -223,12 +269,39 @@ type Actions = {
   upsertMelodyNote: (note: Omit<MelodyNote, "id"> & { id?: string }) => MelodyNote | null;
   updateMelodyNote: (id: string, patch: Partial<Pick<MelodyNote, "pitch" | "start" | "duration" | "velocity">>) => void;
   removeMelodyNote: (id: string) => void;
+  removeMelodyNotes: (ids: readonly string[]) => void;
+  setBlockMelody: (notes: MelodyNote[]) => void;
   clearMelody: () => void;
   snapBlockMelodyToScale: () => void;
+
+  toggleDrumNote: (pitch: number, start: number, duration?: number, velocity?: number) => void;
+  upsertDrumNote: (note: DrumNote) => void;
+  removeDrumNote: (id: string) => void;
+  removeDrumNotes: (ids: readonly string[]) => void;
+  clearDrums: () => void;
+  setDrumsNotes: (notes: DrumNote[]) => void;
+  setDrumsGrid: (grid: Grid) => void;
+  setDrumsVisible: (visible: boolean) => void;
+  setDrumsInstrument: (instrument: InstrumentId | undefined) => void;
+
+  upsertBassNote: (note: BassNote) => void;
+  updateBassNote: (id: string, patch: Partial<Omit<BassNote, "id">>) => void;
+  removeBassNote: (id: string) => void;
+  removeBassNotes: (ids: readonly string[]) => void;
+  setBlockBassline: (notes: BassNote[]) => void;
+  clearBassline: () => void;
+  snapBlockBasslineToScale: () => void;
+  setBasslineGrid: (grid: Grid) => void;
+  setBasslineVisible: (visible: boolean) => void;
+  setBassInstrument: (instrument: InstrumentId | undefined) => void;
+
   setBlockChords: (chords: Chord[]) => void;
   applyAIGeneration: (patch: {
     chords?: Chord[];
     melody?: MelodyNote[];
+    drums?: DrumNote[];
+    bassline?: BassNote[];
+    drumsInstrument?: InstrumentId;
     bassInstrument?: InstrumentId;
     tonic?: PitchClass;
     scaleId?: string;
@@ -253,6 +326,9 @@ type Actions = {
         | "instrument"
         | "melodyInstrument"
         | "melodyMidiChannel"
+        | "drumsInstrument"
+        | "drumsMidiChannel"
+        | "bassMidiChannel"
         | "midiChannel"
         | "color"
         | "bassInstrument"
@@ -319,6 +395,12 @@ function initialState(): State {
     melodyVisible = true,
     melodyCompact = false,
     timelineFit = false,
+    trackOrder = [...DEFAULT_TRACK_ORDER],
+    drumsVisible = true,
+    basslineVisible = true,
+    drumsGrid = 0.25,
+    basslineGrid = 0.5,
+    timelineZoom = DEFAULT_TIMELINE_ZOOM,
     mixer = structuredClone(DEFAULT_MIXER),
     showDegrees = true,
     soundOnHover = false,
@@ -338,6 +420,12 @@ function initialState(): State {
     melodyVisible,
     melodyCompact,
     timelineFit,
+    trackOrder,
+    drumsVisible,
+    basslineVisible,
+    drumsGrid,
+    basslineGrid,
+    timelineZoom,
     mixer,
     showDegrees,
     soundOnHover,
@@ -358,6 +446,8 @@ function initialState(): State {
     selectedItem: 0,
     selectedChord: null,
     selectedMelodyNote: null,
+    selectedDrumNoteId: null,
+    selectedBassNoteId: null,
     past: [],
     future: [],
     playing: false,
@@ -387,6 +477,8 @@ export function selectBlockCtx(s: Pick<State, "tonic" | "scaleId" | "song" | "se
 
 const NO_CHORDS: Chord[] = [];
 const NO_MELODY: MelodyNote[] = [];
+const NO_DRUMS: DrumNote[] = [];
+const NO_BASS: BassNote[] = [];
 
 /** Acordes que a progressão está editando: os do bloco ou os da casa 2 (referência estável, segura em `useStore`). */
 export function selectEditChords(s: Pick<State, "song" | "selectedItem" | "editEnding">): Chord[] {
@@ -400,6 +492,20 @@ export function selectEditMelody(s: Pick<State, "song" | "selectedItem" | "editE
   const block = selectBlock(s);
   if (!block) return NO_MELODY;
   return s.editEnding ? (block.melodyEnding ?? NO_MELODY) : (block.melody ?? NO_MELODY);
+}
+
+/** Hits de bateria em edição: os do bloco ou os da casa 2 (referência estável, segura em `useStore`). */
+export function selectEditDrums(s: Pick<State, "song" | "selectedItem" | "editEnding">): DrumNote[] {
+  const block = selectBlock(s);
+  if (!block) return NO_DRUMS;
+  return s.editEnding ? (block.drumsEnding ?? NO_DRUMS) : (block.drums ?? NO_DRUMS);
+}
+
+/** Notas da bassline em edição: as do bloco ou as da casa 2 (referência estável, segura em `useStore`). */
+export function selectEditBassline(s: Pick<State, "song" | "selectedItem" | "editEnding">): BassNote[] {
+  const block = selectBlock(s);
+  if (!block) return NO_BASS;
+  return s.editEnding ? (block.basslineEnding ?? NO_BASS) : (block.bassline ?? NO_BASS);
 }
 
 export const selectBlock = (s: Pick<State, "song" | "selectedItem">): Block | null => {
@@ -431,6 +537,8 @@ function tonicChordFor(s: Pick<State, "tonic" | "scaleId" | "song">, block: Bloc
 function cloneBlock(b: Block, name: string): Block {
   const fresh = (list: Chord[]) => list.map((c) => ({ ...structuredClone(c), id: newChordId() }));
   const freshMelody = (list: MelodyNote[]) => list.map((m) => ({ ...structuredClone(m), id: newMelodyNoteId() }));
+  const freshDrums = (list: DrumNote[]) => list.map((d) => ({ ...structuredClone(d), id: newDrumNoteId() }));
+  const freshBass = (list: BassNote[]) => list.map((n) => ({ ...structuredClone(n), id: newBassNoteId() }));
   return {
     ...structuredClone(b),
     id: newId("b"),
@@ -439,6 +547,10 @@ function cloneBlock(b: Block, name: string): Block {
     ...(b.ending ? { ending: fresh(b.ending) } : {}),
     ...(b.melody ? { melody: freshMelody(b.melody) } : {}),
     ...(b.melodyEnding ? { melodyEnding: freshMelody(b.melodyEnding) } : {}),
+    ...(b.drums ? { drums: freshDrums(b.drums) } : {}),
+    ...(b.drumsEnding ? { drumsEnding: freshDrums(b.drumsEnding) } : {}),
+    ...(b.bassline ? { bassline: freshBass(b.bassline) } : {}),
+    ...(b.basslineEnding ? { basslineEnding: freshBass(b.basslineEnding) } : {}),
   };
 }
 
@@ -446,7 +558,7 @@ function cloneBlock(b: Block, name: string): Block {
 function fixSelection(
   s: State,
   song: Song,
-): Pick<State, "selectedItem" | "selectedChord" | "selectedMelodyNote" | "regionEnd" | "editEnding"> {
+): Pick<State, "selectedItem" | "selectedChord" | "selectedMelodyNote" | "selectedDrumNoteId" | "selectedBassNoteId" | "regionEnd" | "editEnding"> {
   const selectedItem = Math.max(0, Math.min(s.selectedItem, song.arrangement.length - 1));
   const block = selectBlock({ song, selectedItem });
   const editEnding = s.editEnding && block?.id === selectBlock(s)?.id;
@@ -454,10 +566,16 @@ function fixSelection(
   const keep = s.selectedChord !== null && list.some((c) => c.id === s.selectedChord);
   const melList = editEnding ? (block?.melodyEnding ?? []) : (block?.melody ?? []);
   const keepMel = s.selectedMelodyNote !== null && melList.some((m) => m.id === s.selectedMelodyNote);
+  const drumList = editEnding ? (block?.drumsEnding ?? []) : (block?.drums ?? []);
+  const keepDrum = s.selectedDrumNoteId !== null && drumList.some((d) => d.id === s.selectedDrumNoteId);
+  const bassList = editEnding ? (block?.basslineEnding ?? []) : (block?.bassline ?? []);
+  const keepBass = s.selectedBassNoteId !== null && bassList.some((n) => n.id === s.selectedBassNoteId);
   return {
     selectedItem,
     selectedChord: keep ? s.selectedChord : null,
     selectedMelodyNote: keepMel ? s.selectedMelodyNote : null,
+    selectedDrumNoteId: keepDrum ? s.selectedDrumNoteId : null,
+    selectedBassNoteId: keepBass ? s.selectedBassNoteId : null,
     regionEnd: null,
     editEnding,
   };
@@ -518,12 +636,36 @@ export const useStore = create<Store>()((set, get) => {
     if (!b.melody && create) b.melody = [];
     return b.melody ?? null;
   };
+  const editDrumsList = (song: Song, s: State, create = false): DrumNote[] | null => {
+    const b = currentBlock(song, s);
+    if (!b) return null;
+    if (s.editEnding) {
+      if (!b.drumsEnding && create) b.drumsEnding = [];
+      return b.drumsEnding ?? null;
+    }
+    if (!b.drums && create) b.drums = [];
+    return b.drums ?? null;
+  };
+  const editBassList = (song: Song, s: State, create = false): BassNote[] | null => {
+    const b = currentBlock(song, s);
+    if (!b) return null;
+    if (s.editEnding) {
+      if (!b.basslineEnding && create) b.basslineEnding = [];
+      return b.basslineEnding ?? null;
+    }
+    if (!b.bassline && create) b.bassline = [];
+    return b.bassline ?? null;
+  };
   /** Casa 2 vazia não é guardada. */
   const tidyEnding = (song: Song, s: State) => {
     const b = currentBlock(song, s);
     if (b?.ending && !b.ending.length) delete b.ending;
     if (b?.melodyEnding && !b.melodyEnding.length) delete b.melodyEnding;
     if (b?.melody && !b.melody.length) delete b.melody;
+    if (b?.drumsEnding && !b.drumsEnding.length) delete b.drumsEnding;
+    if (b?.drums && !b.drums.length) delete b.drums;
+    if (b?.basslineEnding && !b.basslineEnding.length) delete b.basslineEnding;
+    if (b?.bassline && !b.bassline.length) delete b.bassline;
   };
 
   const editChord = (id: string, fn: (c: Chord) => void) =>
@@ -559,6 +701,9 @@ export const useStore = create<Store>()((set, get) => {
               }
               if (b.melody?.length) b.melody = transposeMelody(b.melody, melDelta);
               if (b.melodyEnding?.length) b.melodyEnding = transposeMelody(b.melodyEnding, melDelta);
+              if (b.bassline?.length) b.bassline = transposeBassline(b.bassline, melDelta);
+              if (b.basslineEnding?.length) b.basslineEnding = transposeBassline(b.basslineEnding, melDelta);
+              // Bateria (drums/drumsEnding) nunca é transposta.
               // Modulações acompanham: a relação entre as tonalidades se mantém.
               if (b.key) b.key = { ...b.key, tonic: mod12(b.key.tonic + delta) };
             }
@@ -595,10 +740,37 @@ export const useStore = create<Store>()((set, get) => {
     setMelodyVisible: (melodyVisible) => set({ melodyVisible }),
     setMelodyCompact: (melodyCompact) => set({ melodyCompact }),
     setTimelineFit: (timelineFit) => set({ timelineFit }),
+    moveTrack: (id, dir) =>
+      set((s) => {
+        const idx = s.trackOrder.indexOf(id);
+        const target = idx + dir;
+        if (idx < 0 || target < 0 || target >= s.trackOrder.length) return {};
+        const next = [...s.trackOrder];
+        [next[idx], next[target]] = [next[target], next[idx]];
+        return { trackOrder: next };
+      }),
+    setTrackOrder: (order) => set({ trackOrder: sanitizeTrackOrder(order) }),
+    setTimelineZoom: (pxPerBeat) => set({ timelineZoom: sanitizeTimelineZoom(pxPerBeat) }),
     setDockPanel: (panel, expanded) => set((s) => ({ dockPanels: { ...s.dockPanels, [panel]: expanded } })),
     toggleDockPanel: (panel) => set((s) => ({ dockPanels: { ...s.dockPanels, [panel]: !s.dockPanels[panel] } })),
     selectMelodyNote: (selectedMelodyNote) =>
-      set(selectedMelodyNote ? { selectedMelodyNote, selectedChord: null, regionEnd: null } : { selectedMelodyNote }),
+      set(
+        selectedMelodyNote
+          ? { selectedMelodyNote, selectedChord: null, regionEnd: null, selectedDrumNoteId: null, selectedBassNoteId: null }
+          : { selectedMelodyNote },
+      ),
+    selectDrumNote: (selectedDrumNoteId) =>
+      set(
+        selectedDrumNoteId
+          ? { selectedDrumNoteId, selectedChord: null, regionEnd: null, selectedMelodyNote: null, selectedBassNoteId: null }
+          : { selectedDrumNoteId },
+      ),
+    selectBassNote: (selectedBassNoteId) =>
+      set(
+        selectedBassNoteId
+          ? { selectedBassNoteId, selectedChord: null, regionEnd: null, selectedMelodyNote: null, selectedDrumNoteId: null }
+          : { selectedBassNoteId },
+      ),
     setTrackMix: (track, patch) => {
       const cur = get().mixer;
       const prev = cur[track];
@@ -630,6 +802,8 @@ export const useStore = create<Store>()((set, get) => {
         selectedItem: playhead.itemIndex,
         selectedChord: keep ? s.selectedChord : null,
         selectedMelodyNote: null,
+        selectedDrumNoteId: null,
+        selectedBassNoteId: null,
         regionEnd: null,
         editEnding: false,
       });
@@ -719,8 +893,13 @@ export const useStore = create<Store>()((set, get) => {
       }),
 
     selectChord: (selectedChord) =>
-      set(selectedChord ? { selectedChord, selectedMelodyNote: null, regionEnd: null } : { selectedChord, regionEnd: null }),
-    setEditEnding: (editEnding) => set({ editEnding, selectedChord: null, selectedMelodyNote: null, regionEnd: null }),
+      set(
+        selectedChord
+          ? { selectedChord, selectedMelodyNote: null, selectedDrumNoteId: null, selectedBassNoteId: null, regionEnd: null }
+          : { selectedChord, regionEnd: null },
+      ),
+    setEditEnding: (editEnding) =>
+      set({ editEnding, selectedChord: null, selectedMelodyNote: null, selectedDrumNoteId: null, selectedBassNoteId: null, regionEnd: null }),
     clearEnding: () =>
       commit(
         (song, s) => {
@@ -728,9 +907,11 @@ export const useStore = create<Store>()((set, get) => {
           if (b) {
             delete b.ending;
             delete b.melodyEnding;
+            delete b.drumsEnding;
+            delete b.basslineEnding;
           }
         },
-        { selectedChord: null, selectedMelodyNote: null, editEnding: false },
+        { selectedChord: null, selectedMelodyNote: null, selectedDrumNoteId: null, selectedBassNoteId: null, editEnding: false },
       ),
 
     removeChord: (id) =>
@@ -784,8 +965,10 @@ export const useStore = create<Store>()((set, get) => {
             const b = currentBlock(song, st)!;
             delete b.ending;
             delete b.melodyEnding;
+            delete b.drumsEnding;
+            delete b.basslineEnding;
           },
-          { selectedChord: null, selectedMelodyNote: null },
+          { selectedChord: null, selectedMelodyNote: null, selectedDrumNoteId: null, selectedBassNoteId: null },
         );
         return;
       }
@@ -896,6 +1079,47 @@ export const useStore = create<Store>()((set, get) => {
         get().selectedMelodyNote === id ? { selectedMelodyNote: null } : {},
       ),
 
+    removeMelodyNotes: (ids) => {
+      if (!ids.length) return;
+      const idSet = new Set(ids);
+      const cur = selectEditMelody(get());
+      if (!cur.some((n) => idSet.has(n.id))) return;
+      const sel = get().selectedMelodyNote;
+      commit(
+        (song, st) => {
+          const b = currentBlock(song, st);
+          const list = editMelodyList(song, st);
+          if (!b || !list) return;
+          const next = list.filter((n) => !idSet.has(n.id));
+          if (st.editEnding) {
+            if (next.length) b.melodyEnding = next;
+            else delete b.melodyEnding;
+          } else {
+            if (next.length) b.melody = next;
+            else delete b.melody;
+          }
+        },
+        sel && idSet.has(sel) ? { selectedMelodyNote: null } : {},
+      );
+    },
+
+    setBlockMelody: (notes) =>
+      commit(
+        (song, st) => {
+          const b = currentBlock(song, st);
+          if (!b) return;
+          const next = normalizeMonophonic(structuredClone(notes));
+          if (st.editEnding) {
+            if (next.length) b.melodyEnding = next;
+            else delete b.melodyEnding;
+          } else {
+            if (next.length) b.melody = next;
+            else delete b.melody;
+          }
+        },
+        { selectedMelodyNote: null },
+      ),
+
     clearMelody: () =>
       commit(
         (song, st) => {
@@ -922,6 +1146,263 @@ export const useStore = create<Store>()((set, get) => {
       });
     },
 
+    toggleDrumNote: (pitch, start, duration, velocity) => {
+      const s = get();
+      if (!selectBlock(s)) return;
+      commit((song, st) => {
+        const b = currentBlock(song, st);
+        if (!b) return;
+        const list = editDrumsList(song, st, true) ?? [];
+        const next = toggleDrumNoteList(list, pitch, start, duration, velocity);
+        if (st.editEnding) {
+          if (next.length) b.drumsEnding = next;
+          else delete b.drumsEnding;
+        } else {
+          if (next.length) b.drums = next;
+          else delete b.drums;
+        }
+      });
+    },
+
+    upsertDrumNote: (note) => {
+      const s = get();
+      if (!selectBlock(s)) return;
+      const full = makeDrumNote(note.pitch, note.start, note.duration, note.velocity);
+      if (note.id) full.id = note.id;
+      commit(
+        (song, st) => {
+          const b = currentBlock(song, st);
+          if (!b) return;
+          const list = editDrumsList(song, st, true) ?? [];
+          const next = upsertDrumList(list, full);
+          if (st.editEnding) b.drumsEnding = next;
+          else b.drums = next;
+        },
+        { selectedDrumNoteId: full.id },
+      );
+    },
+
+    removeDrumNote: (id) =>
+      commit(
+        (song, st) => {
+          const b = currentBlock(song, st);
+          const list = editDrumsList(song, st);
+          if (!b || !list) return;
+          const next = list.filter((n) => n.id !== id);
+          if (st.editEnding) {
+            if (next.length) b.drumsEnding = next;
+            else delete b.drumsEnding;
+          } else {
+            if (next.length) b.drums = next;
+            else delete b.drums;
+          }
+        },
+        get().selectedDrumNoteId === id ? { selectedDrumNoteId: null } : {},
+      ),
+
+    removeDrumNotes: (ids) => {
+      if (!ids.length) return;
+      const idSet = new Set(ids);
+      const cur = selectEditDrums(get());
+      if (!cur.some((n) => idSet.has(n.id))) return;
+      const sel = get().selectedDrumNoteId;
+      commit(
+        (song, st) => {
+          const b = currentBlock(song, st);
+          const list = editDrumsList(song, st);
+          if (!b || !list) return;
+          const next = list.filter((n) => !idSet.has(n.id));
+          if (st.editEnding) {
+            if (next.length) b.drumsEnding = next;
+            else delete b.drumsEnding;
+          } else {
+            if (next.length) b.drums = next;
+            else delete b.drums;
+          }
+        },
+        sel && idSet.has(sel) ? { selectedDrumNoteId: null } : {},
+      );
+    },
+
+    clearDrums: () =>
+      commit(
+        (song, st) => {
+          const b = currentBlock(song, st);
+          if (!b) return;
+          if (st.editEnding) delete b.drumsEnding;
+          else delete b.drums;
+        },
+        { selectedDrumNoteId: null },
+      ),
+
+    setDrumsNotes: (notes) =>
+      commit(
+        (song, st) => {
+          const b = currentBlock(song, st);
+          if (!b) return;
+          const next = normalizeDrums(structuredClone(notes));
+          if (st.editEnding) {
+            if (next.length) b.drumsEnding = next;
+            else delete b.drumsEnding;
+          } else {
+            if (next.length) b.drums = next;
+            else delete b.drums;
+          }
+        },
+        { selectedDrumNoteId: null },
+      ),
+
+    setDrumsGrid: (drumsGrid) => set({ drumsGrid }),
+    setDrumsVisible: (drumsVisible) => set({ drumsVisible }),
+    setDrumsInstrument: (instrument) =>
+      commit((song, st) => {
+        const b = currentBlock(song, st);
+        if (instrument === undefined) {
+          if (b) delete b.drumsInstrument;
+          else delete song.drumsInstrument;
+          return;
+        }
+        if (!hasInstrument(instrument)) return;
+        if (b) b.drumsInstrument = instrument;
+        else song.drumsInstrument = instrument;
+      }),
+
+    upsertBassNote: (note) => {
+      const s = get();
+      if (!selectBlock(s)) return;
+      const full = makeBassNote(note.pitch, note.start, note.duration, note.velocity);
+      if (note.id) full.id = note.id;
+      commit(
+        (song, st) => {
+          const b = currentBlock(song, st);
+          if (!b) return;
+          const list = editBassList(song, st, true) ?? [];
+          const next = upsertBassList(list, full);
+          if (st.editEnding) b.basslineEnding = next;
+          else b.bassline = next;
+        },
+        { selectedBassNoteId: full.id },
+      );
+    },
+
+    updateBassNote: (id, patch) =>
+      commit((song, st) => {
+        const b = currentBlock(song, st);
+        const list = editBassList(song, st);
+        const cur = list?.find((n) => n.id === id);
+        if (!b || !list || !cur) return;
+        const nextNote = makeBassNote(
+          patch.pitch ?? cur.pitch,
+          patch.start ?? cur.start,
+          patch.duration ?? cur.duration,
+          "velocity" in patch ? patch.velocity : cur.velocity,
+        );
+        nextNote.id = cur.id;
+        const next = upsertBassList(list, nextNote);
+        if (st.editEnding) b.basslineEnding = next;
+        else b.bassline = next;
+      }),
+
+    removeBassNote: (id) =>
+      commit(
+        (song, st) => {
+          const b = currentBlock(song, st);
+          const list = editBassList(song, st);
+          if (!b || !list) return;
+          const next = list.filter((n) => n.id !== id);
+          if (st.editEnding) {
+            if (next.length) b.basslineEnding = next;
+            else delete b.basslineEnding;
+          } else {
+            if (next.length) b.bassline = next;
+            else delete b.bassline;
+          }
+        },
+        get().selectedBassNoteId === id ? { selectedBassNoteId: null } : {},
+      ),
+
+    removeBassNotes: (ids) => {
+      if (!ids.length) return;
+      const idSet = new Set(ids);
+      const cur = selectEditBassline(get());
+      if (!cur.some((n) => idSet.has(n.id))) return;
+      const sel = get().selectedBassNoteId;
+      commit(
+        (song, st) => {
+          const b = currentBlock(song, st);
+          const list = editBassList(song, st);
+          if (!b || !list) return;
+          const next = list.filter((n) => !idSet.has(n.id));
+          if (st.editEnding) {
+            if (next.length) b.basslineEnding = next;
+            else delete b.basslineEnding;
+          } else {
+            if (next.length) b.bassline = next;
+            else delete b.bassline;
+          }
+        },
+        sel && idSet.has(sel) ? { selectedBassNoteId: null } : {},
+      );
+    },
+
+    setBlockBassline: (notes) =>
+      commit(
+        (song, st) => {
+          const b = currentBlock(song, st);
+          if (!b) return;
+          const next = normalizeBassMonophonic(structuredClone(notes));
+          if (st.editEnding) {
+            if (next.length) b.basslineEnding = next;
+            else delete b.basslineEnding;
+          } else {
+            if (next.length) b.bassline = next;
+            else delete b.bassline;
+          }
+        },
+        { selectedBassNoteId: null },
+      ),
+
+    clearBassline: () =>
+      commit(
+        (song, st) => {
+          const b = currentBlock(song, st);
+          if (!b) return;
+          if (st.editEnding) delete b.basslineEnding;
+          else delete b.bassline;
+        },
+        { selectedBassNoteId: null },
+      ),
+
+    snapBlockBasslineToScale: () => {
+      const s = get();
+      const ctx = selectBlockCtx(s);
+      const cur = selectEditBassline(s);
+      if (!ctx || !cur.length) return;
+      const snapped = snapBasslineToScale(cur, ctx.tonic, ctx.scale);
+      if (snapped.every((n, i) => n.pitch === cur[i].pitch)) return;
+      commit((song, st) => {
+        const b = currentBlock(song, st);
+        if (!b) return;
+        if (st.editEnding) b.basslineEnding = snapped;
+        else b.bassline = snapped;
+      });
+    },
+
+    setBasslineGrid: (basslineGrid) => set({ basslineGrid }),
+    setBasslineVisible: (basslineVisible) => set({ basslineVisible }),
+    setBassInstrument: (instrument) =>
+      commit((song, st) => {
+        const b = currentBlock(song, st);
+        if (instrument === undefined) {
+          if (b) delete b.bassInstrument;
+          else delete song.bassInstrument;
+          return;
+        }
+        if (!hasInstrument(instrument)) return;
+        if (b) b.bassInstrument = instrument;
+        else song.bassInstrument = instrument;
+      }),
+
     setBlockChords: (chords) =>
       commit(
         (song, st) => {
@@ -945,6 +1426,9 @@ export const useStore = create<Store>()((set, get) => {
       const hasChange =
         patch.chords !== undefined ||
         patch.melody !== undefined ||
+        patch.drums !== undefined ||
+        patch.bassline !== undefined ||
+        patch.drumsInstrument !== undefined ||
         patch.bassInstrument !== undefined ||
         patch.tonic !== undefined ||
         patch.scaleId !== undefined;
@@ -954,9 +1438,23 @@ export const useStore = create<Store>()((set, get) => {
       if (patch.chords !== undefined) {
         extra.selectedChord = patch.chords[0]?.id ?? null;
         extra.selectedMelodyNote = null;
+        extra.selectedDrumNoteId = null;
+        extra.selectedBassNoteId = null;
       } else if (patch.melody !== undefined) {
         extra.selectedMelodyNote = patch.melody[0]?.id ?? null;
         extra.selectedChord = null;
+        extra.selectedDrumNoteId = null;
+        extra.selectedBassNoteId = null;
+      } else if (patch.bassline !== undefined) {
+        extra.selectedBassNoteId = patch.bassline[0]?.id ?? null;
+        extra.selectedChord = null;
+        extra.selectedMelodyNote = null;
+        extra.selectedDrumNoteId = null;
+      } else if (patch.drums !== undefined) {
+        extra.selectedDrumNoteId = patch.drums[0]?.id ?? null;
+        extra.selectedChord = null;
+        extra.selectedMelodyNote = null;
+        extra.selectedBassNoteId = null;
       }
       if (!block.key) {
         if (patch.tonic !== undefined && Number.isFinite(patch.tonic)) {
@@ -990,6 +1488,31 @@ export const useStore = create<Store>()((set, get) => {
             delete b.melody;
           }
         }
+        if (patch.drums !== undefined) {
+          const cleanDrums = normalizeDrums(structuredClone(patch.drums));
+          if (st.editEnding) {
+            if (cleanDrums.length) b.drumsEnding = cleanDrums;
+            else delete b.drumsEnding;
+          } else if (cleanDrums.length) {
+            b.drums = cleanDrums;
+          } else {
+            delete b.drums;
+          }
+        }
+        if (patch.bassline !== undefined) {
+          const cleanBass = structuredClone(patch.bassline);
+          if (st.editEnding) {
+            if (cleanBass.length) b.basslineEnding = cleanBass;
+            else delete b.basslineEnding;
+          } else if (cleanBass.length) {
+            b.bassline = cleanBass;
+          } else {
+            delete b.bassline;
+          }
+        }
+        if (patch.drumsInstrument !== undefined && hasInstrument(patch.drumsInstrument)) {
+          b.drumsInstrument = patch.drumsInstrument;
+        }
         if (patch.bassInstrument !== undefined && hasInstrument(patch.bassInstrument)) {
           b.bassInstrument = patch.bassInstrument;
         }
@@ -1002,7 +1525,8 @@ export const useStore = create<Store>()((set, get) => {
       }, extra);
     },
 
-    selectItem: (selectedItem) => set({ selectedItem, selectedChord: null, selectedMelodyNote: null, regionEnd: null, editEnding: false }),
+    selectItem: (selectedItem) =>
+      set({ selectedItem, selectedChord: null, selectedMelodyNote: null, selectedDrumNoteId: null, selectedBassNoteId: null, regionEnd: null, editEnding: false }),
 
     addBlock: () => {
       const s = get();
@@ -1068,12 +1592,12 @@ export const useStore = create<Store>()((set, get) => {
         if (!b) return;
         for (const [k, v] of Object.entries(patch) as [keyof typeof patch, unknown][]) {
           let value = v;
-          if (k === "bpm" || k === "midiChannel" || k === "melodyMidiChannel" || k === "rampTo") {
-            const [lo, hi] = k === "midiChannel" || k === "melodyMidiChannel" ? [1, 16] : [30, 300];
+          if (k === "bpm" || k === "midiChannel" || k === "melodyMidiChannel" || k === "drumsMidiChannel" || k === "bassMidiChannel" || k === "rampTo") {
+            const [lo, hi] = k === "midiChannel" || k === "melodyMidiChannel" || k === "drumsMidiChannel" || k === "bassMidiChannel" ? [1, 16] : [30, 300];
             value = typeof v === "number" && Number.isFinite(v) ? Math.max(lo, Math.min(hi, Math.round(v))) : undefined;
           }
           if (k === "color") value = typeof v === "string" && /^#[0-9a-f]{3,8}$/i.test(v) ? v : b.color;
-          if (k === "bassInstrument" || k === "melodyInstrument") value = typeof v === "string" && hasInstrument(v) ? v : undefined;
+          if (k === "bassInstrument" || k === "melodyInstrument" || k === "drumsInstrument") value = typeof v === "string" && hasInstrument(v) ? v : undefined;
           if (k === "drone") value = v === true ? true : undefined;
           if (k === "key") {
             const key = v as Block["key"];
@@ -1112,7 +1636,7 @@ export const useStore = create<Store>()((set, get) => {
           song.blocks = Object.fromEntries(blocks.map((b) => [b.id, b]));
           song.arrangement = arrangement;
         },
-        { selectedItem: 0, selectedChord: null, selectedMelodyNote: null, tonic },
+        { selectedItem: 0, selectedChord: null, selectedMelodyNote: null, selectedDrumNoteId: null, selectedBassNoteId: null, tonic },
       );
     },
 
@@ -1162,6 +1686,8 @@ export const useStore = create<Store>()((set, get) => {
         selectedItem: 0,
         selectedChord: null,
         selectedMelodyNote: null,
+        selectedDrumNoteId: null,
+        selectedBassNoteId: null,
         regionEnd: null,
         editEnding: false,
         past: [],
@@ -1183,6 +1709,8 @@ export const useStore = create<Store>()((set, get) => {
         selectedItem: 0,
         selectedChord: null,
         selectedMelodyNote: null,
+        selectedDrumNoteId: null,
+        selectedBassNoteId: null,
         regionEnd: null,
         editEnding: false,
         past: [],
@@ -1205,6 +1733,8 @@ export const useStore = create<Store>()((set, get) => {
         selectedItem: 0,
         selectedChord: null,
         selectedMelodyNote: null,
+        selectedDrumNoteId: null,
+        selectedBassNoteId: null,
         regionEnd: null,
         editEnding: false,
         past: [],
@@ -1266,6 +1796,12 @@ function buildSession(s: State): Session {
     melodyVisible: s.melodyVisible,
     melodyCompact: s.melodyCompact,
     timelineFit: s.timelineFit,
+    trackOrder: s.trackOrder,
+    drumsVisible: s.drumsVisible,
+    basslineVisible: s.basslineVisible,
+    drumsGrid: s.drumsGrid,
+    basslineGrid: s.basslineGrid,
+    timelineZoom: s.timelineZoom,
     mixer: s.mixer,
     showDegrees: s.showDegrees,
     soundOnHover: s.soundOnHover,

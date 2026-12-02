@@ -5,9 +5,16 @@ import {
   planToChords,
   type AIGenerationOptions,
 } from "./client";
-import { buildOfflineSkillPlan, generateOfflineSkillPatch } from "./skillFallback";
+import {
+  buildOfflineBassline,
+  buildOfflineDrums,
+  buildOfflineSkillPlan,
+  generateOfflineSkillPatch,
+} from "./skillFallback";
+import { BASS_EPS, BASS_MAX_PITCH, BASS_MIN_PITCH, makeBassNote } from "../core/bassline";
 import { isRest, makeChord } from "../core/chords";
 import { scaleContext } from "../core/diatonic";
+import { DRUM_MAX_PITCH, DRUM_MIN_PITCH, makeDrumNote } from "../core/drums";
 import { chordAtBeat } from "../core/harmonize";
 import { MELODY_DEFAULT_HIGH, MELODY_DEFAULT_LOW, MELODY_EPS, makeMelodyNote } from "../core/melody";
 import { chordIntervals } from "../core/modifiers";
@@ -132,7 +139,9 @@ describe("skillFallback — modo harmonize", () => {
     expect(patch.chords).toBeDefined();
     expect(patch.chords!.some((c) => !isRest(c))).toBe(true);
     expect(patch.melody).toBeUndefined();
-    expect(patch.bassInstrument).toBe("contrabass-pizz");
+    expect(patch.bassline).toBeDefined();
+    expect(patch.bassline!.length).toBeGreaterThan(0);
+    expect(patch.bassInstrument).toBe("electric-bass-finger");
 
     // Verifica que os acordes gerados cobrem os 16 tempos da melodia e harmonizam com a tônica/dominante
     const totalBeats = patch.chords!.reduce((sum, c) => sum + c.duration, 0);
@@ -354,5 +363,224 @@ describe("skillFallback — modo inpaint", () => {
     expect(patch.melody).toBeDefined();
     expect(patch.melody!.some((n) => n.id === keepStart.id)).toBe(true);
     expect(patch.melody!.some((n) => n.id === keepEnd.id)).toBe(true);
+  });
+});
+
+describe("skillFallback — bateria GM e bassline offline", () => {
+  it("buildOfflineDrums gera grooves distintos por gênero, compasso e densidade", () => {
+    const genres = [
+      "pop",
+      "rock",
+      "jazz",
+      "bossa",
+      "lofi",
+      "funk",
+      "electronic",
+      "trap",
+      "rnb",
+      "cinematic",
+    ];
+    for (const g of genres) {
+      const hits = buildOfflineDrums(4, [4, 4], g, 6, true);
+      expect(hits.length).toBeGreaterThan(0);
+      for (const h of hits) {
+        expect(h.pitch).toBeGreaterThanOrEqual(DRUM_MIN_PITCH);
+        expect(h.pitch).toBeLessThanOrEqual(DRUM_MAX_PITCH);
+        expect(h.start).toBeGreaterThanOrEqual(0);
+        expect(h.start).toBeLessThan(16);
+      }
+    }
+
+    // Jazz usa Ride (51), Trap usa Clap (39) em half-time, Bossa usa Rimshot (37) + Conga (63)
+    const jazzHits = buildOfflineDrums(4, [4, 4], "jazz", 6, false);
+    expect(jazzHits.some((h) => h.pitch === 51)).toBe(true);
+    const trapHits = buildOfflineDrums(4, [4, 4], "trap", 7, false);
+    expect(trapHits.some((h) => h.pitch === 39 && h.start === 2)).toBe(true);
+    const bossaHits = buildOfflineDrums(4, [4, 4], "bossa", 6, false);
+    expect(bossaHits.some((h) => h.pitch === 37)).toBe(true);
+    expect(bossaHits.some((h) => h.pitch === 63)).toBe(true);
+
+    // Compasso composto (6/8) e densidade baixa vs alta
+    const sparse68 = buildOfflineDrums(2, [6, 8], "rock", 2, false);
+    const dense68 = buildOfflineDrums(2, [6, 8], "rock", 9, false);
+    expect(sparse68.length).toBeLessThan(dense68.length);
+    expect(dense68.every((h) => h.start < 12)).toBe(true);
+  });
+
+  it("buildOfflineBassline segue harmonia, faixa 24..64, slash chords e invariante monofônica", () => {
+    const gSlashB = makeChord(7, "maj", 4);
+    gSlashB.bass = 11; // G/B -> baixo B (pc 11)
+    const chords = [
+      makeChord(0, "maj", 4),
+      makeChord(9, "m", 4),
+      gSlashB,
+      makeChord(0, "maj", 4),
+    ];
+    const ctx = scaleContext(0, "major");
+
+    for (const g of ["jazz", "bossa", "funk", "rock", "trap", "cinematic"]) {
+      const bass = buildOfflineBassline(chords, [4, 4], ctx, g, 6);
+      expect(bass.length).toBeGreaterThan(0);
+      for (let i = 0; i < bass.length; i++) {
+        const n = bass[i];
+        expect(n.pitch).toBeGreaterThanOrEqual(BASS_MIN_PITCH);
+        expect(n.pitch).toBeLessThanOrEqual(BASS_MAX_PITCH);
+        if (i > 0) {
+          const prev = bass[i - 1];
+          expect(prev.start + prev.duration).toBeLessThanOrEqual(n.start + BASS_EPS);
+        }
+      }
+      // Compasso 2 (beats 8..12) deve iniciar na nota de baixo B (pc 11)
+      const gSlashBNote = bass.find((n) => Math.abs(n.start - 8) < 1e-6);
+      expect(gSlashBNote).toBeDefined();
+      expect(mod12(gSlashBNote!.pitch)).toBe(11);
+    }
+  });
+
+  it("generateOfflineSkillPatch suporta modos drums, bass, full com includeDrums e inpaint de drums+bass", () => {
+    const song = makeSong();
+    const block = makeBlock("Groove", 0, [
+      makeChord(0, "maj", 4),
+      makeChord(5, "maj", 4),
+      makeChord(7, "maj", 4),
+      makeChord(0, "maj", 4),
+    ]);
+
+    const drumsOnly = generateOfflineSkillPatch({
+      block,
+      song,
+      tonic: 0,
+      scaleId: "major",
+      options: baseOptions({ mode: "drums", genre: "trap", bars: 4 }),
+      melodyGridBeats: 0.25,
+    });
+    expect(drumsOnly.patch.drums!.length).toBeGreaterThan(0);
+    expect(drumsOnly.patch.drumsInstrument).toBe("drum-808");
+    expect(drumsOnly.patch.chords).toBeUndefined();
+    expect(drumsOnly.patch.bassline).toBeUndefined();
+
+    const bassOnly = generateOfflineSkillPatch({
+      block,
+      song,
+      tonic: 0,
+      scaleId: "major",
+      options: baseOptions({ mode: "bass", genre: "jazz", bars: 4 }),
+      melodyGridBeats: 0.25,
+    });
+    expect(bassOnly.patch.bassline!.length).toBeGreaterThan(0);
+    expect(bassOnly.patch.bassInstrument).toBe("contrabass-pizz");
+    expect(bassOnly.patch.chords).toBeUndefined();
+    expect(bassOnly.patch.drums).toBeUndefined();
+
+    const fullWithDrums = generateOfflineSkillPatch({
+      block,
+      song,
+      tonic: 0,
+      scaleId: "major",
+      options: baseOptions({ mode: "full", genre: "rock", bars: 4, includeDrums: true }),
+      melodyGridBeats: 0.25,
+    });
+    expect(fullWithDrums.patch.chords).toHaveLength(4);
+    expect(fullWithDrums.patch.melody!.length).toBeGreaterThan(0);
+    expect(fullWithDrums.patch.bassline!.length).toBeGreaterThan(0);
+    expect(fullWithDrums.patch.drums!.length).toBeGreaterThan(0);
+    expect(fullWithDrums.patch.bassInstrument).toBe("electric-bass-finger");
+    expect(fullWithDrums.patch.drumsInstrument).toBe("drum-kit-studio");
+
+    // Inpaint de bass + drums preserva compassos 0 e 3
+    const keepBass0 = makeBassNote(36, 0, 2, 0.85);
+    const keepBass3 = makeBassNote(36, 12, 2, 0.85);
+    const keepDrum0 = makeDrumNote(36, 0, 0.25, 0.9);
+    const keepDrum3 = makeDrumNote(42, 14, 0.25, 0.7);
+    block.bassline = [keepBass0, makeBassNote(43, 5, 1, 0.8), keepBass3];
+    block.drums = [keepDrum0, makeDrumNote(38, 5, 0.25, 0.85), keepDrum3];
+
+    const inpainted = generateOfflineSkillPatch({
+      block,
+      song,
+      tonic: 0,
+      scaleId: "major",
+      options: baseOptions({
+        mode: "inpaint",
+        genre: "funk",
+        bars: 4,
+        inpaintRange: { startBar: 1, endBar: 3, roles: ["bass", "drums"] },
+      }),
+      melodyGridBeats: 0.25,
+    });
+    expect(inpainted.patch.bassline!.some((n) => n.id === keepBass0.id)).toBe(true);
+    expect(inpainted.patch.bassline!.some((n) => n.id === keepBass3.id)).toBe(true);
+    expect(inpainted.patch.bassline!.some((n) => n.start >= 4 && n.start < 12)).toBe(true);
+    expect(inpainted.patch.drums!.some((n) => n.id === keepDrum0.id)).toBe(true);
+    expect(inpainted.patch.drums!.some((n) => n.id === keepDrum3.id)).toBe(true);
+    expect(inpainted.patch.drums!.some((n) => n.start >= 4 && n.start < 12)).toBe(true);
+  });
+
+  it("gera faixas isoladas via targetRoles preservando demais pistas e preenche ValidationReport completo", () => {
+    const song = makeSong();
+    const block = makeBlock("Isolado", 0, [
+      makeChord(0, "maj", 4),
+      makeChord(5, "maj", 4),
+      makeChord(7, "maj", 4),
+      makeChord(0, "maj", 4),
+    ]);
+    block.melody = [
+      makeMelodyNote(72, 0, 2, 0.85),
+      makeMelodyNote(77, 4, 2, 0.85),
+      makeMelodyNote(79, 8, 2, 0.85),
+      makeMelodyNote(72, 12, 4, 0.9),
+    ];
+
+    const onlyChords = generateOfflineSkillPatch({
+      block,
+      song,
+      tonic: 0,
+      scaleId: "major",
+      options: baseOptions({ mode: "custom", targetRoles: ["chords"], bars: 4 }),
+      melodyGridBeats: 0.25,
+    });
+    expect(onlyChords.patch.chords?.length).toBeGreaterThan(0);
+    expect(onlyChords.patch.melody).toBeUndefined();
+    expect(onlyChords.patch.bassline).toBeUndefined();
+    expect(onlyChords.patch.drums).toBeUndefined();
+    expect(onlyChords.validationReport.overall_score).toBeGreaterThan(0);
+    expect(onlyChords.validationReport.failed_bars).toEqual([]);
+    expect(onlyChords.validationReport.failed_roles).toEqual([]);
+    expect(onlyChords.validationReport.metrics_by_role?.chords).toBeGreaterThan(0);
+    expect(onlyChords.validationReport.suggestions?.length).toBeGreaterThan(0);
+
+    const onlyMelody = generateOfflineSkillPatch({
+      block,
+      song,
+      tonic: 0,
+      scaleId: "major",
+      options: baseOptions({ mode: "custom", targetRoles: ["melody"], bars: 4, harmonicStrictness: "strict" }),
+      melodyGridBeats: 0.25,
+    });
+    expect(onlyMelody.patch.melody?.length).toBeGreaterThan(0);
+    expect(onlyMelody.patch.chords).toBeUndefined();
+    expect(onlyMelody.patch.bassline).toBeUndefined();
+    expect(onlyMelody.patch.drums).toBeUndefined();
+    expect(onlyMelody.validationReport.metrics_by_role?.melody).toBeGreaterThan(0);
+
+    const bassAndDrums = generateOfflineSkillPatch({
+      block,
+      song,
+      tonic: 0,
+      scaleId: "major",
+      options: baseOptions({
+        mode: "custom",
+        targetRoles: ["bass", "drums"],
+        bars: 4,
+        perTrackDensity: { bass: 2, drums: 9 },
+      }),
+      melodyGridBeats: 0.25,
+    });
+    expect(bassAndDrums.patch.bassline?.length).toBeGreaterThan(0);
+    expect(bassAndDrums.patch.drums?.length).toBeGreaterThan(0);
+    expect(bassAndDrums.patch.chords).toBeUndefined();
+    expect(bassAndDrums.patch.melody).toBeUndefined();
+    expect(bassAndDrums.validationReport.metrics_by_role?.bass).toBeGreaterThan(0);
+    expect(bassAndDrums.validationReport.metrics_by_role?.drums).toBeGreaterThan(0);
   });
 });

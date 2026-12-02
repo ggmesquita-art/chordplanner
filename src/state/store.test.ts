@@ -1,20 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { INSTRUMENTS, hasInstrument } from "../audio/instruments";
 import { FAMILY_SUGGESTIONS, SCALE_SUGGESTIONS, suggestionsFor } from "../audio/scaleInstruments";
-import { isRest } from "../core/chords";
+import { makeBassNote } from "../core/bassline";
+import { isRest, makeChord } from "../core/chords";
+import { makeDrumNote } from "../core/drums";
+import { makeMelodyNote } from "../core/melody";
 import { SCALES } from "../core/scales";
 import { makeSong } from "../core/song";
 import { sanitizeContent } from "../export/json";
 import { repository } from "./repository";
 import {
   DEFAULT_MIXER,
+  DEFAULT_TRACK_ORDER,
   blockKey,
   contentHash,
   normalizeHash,
   selectBlock,
   selectBlockCtx,
   selectDirty,
+  selectEditBassline,
   selectEditChords,
+  selectEditDrums,
   selectEditMelody,
   selectRegion,
   useStore,
@@ -676,3 +682,234 @@ describe("Etapa 6 (melodia, durações menores e N.C. no store)", () => {
 });
 
 const chordsOf = () => selectBlock(useStore.getState())!.chords;
+
+describe("Task 9 — trackOrder, timelineZoom, drums e bassline", () => {
+  beforeEach(() => {
+    useStore.setState({
+      song: makeSong(),
+      tonic: 0,
+      scaleId: "major",
+      trackOrder: [...DEFAULT_TRACK_ORDER],
+      timelineZoom: 56,
+      drumsVisible: true,
+      basslineVisible: true,
+      drumsGrid: 0.25,
+      basslineGrid: 0.5,
+      selectedItem: 0,
+      selectedChord: null,
+      selectedMelodyNote: null,
+      selectedDrumNoteId: null,
+      selectedBassNoteId: null,
+      editEnding: false,
+      past: [],
+      future: [],
+    });
+  });
+
+  it("moveTrack move para cima/baixo e respeita os limites; setTrackOrder sanitiza", () => {
+    const st = useStore.getState();
+    st.moveTrack("arrangement", -1);
+    expect(useStore.getState().trackOrder).toEqual([...DEFAULT_TRACK_ORDER]);
+    st.moveTrack("bassline", 1);
+    expect(useStore.getState().trackOrder).toEqual([...DEFAULT_TRACK_ORDER]);
+
+    st.moveTrack("drums", -1);
+    expect(useStore.getState().trackOrder).toEqual(["arrangement", "melody", "drums", "chords", "bassline"]);
+    st.moveTrack("drums", 1);
+    expect(useStore.getState().trackOrder).toEqual([...DEFAULT_TRACK_ORDER]);
+
+    st.setTrackOrder(["bassline", "chords"]);
+    expect(useStore.getState().trackOrder).toEqual(["bassline", "chords", "arrangement", "melody", "drums"]);
+  });
+
+  it("setTimelineZoom clampa entre 32 e 128", () => {
+    useStore.getState().setTimelineZoom(16);
+    expect(useStore.getState().timelineZoom).toBe(32);
+    useStore.getState().setTimelineZoom(200);
+    expect(useStore.getState().timelineZoom).toBe(128);
+    useStore.getState().setTimelineZoom(76);
+    expect(useStore.getState().timelineZoom).toBe(76);
+  });
+
+  it("CRUD, toggle e preset de drums com undo/redo", () => {
+    const st = useStore.getState();
+    st.toggleDrumNote(36, 0, 0.25, 0.9);
+    expect(selectEditDrums(useStore.getState())).toHaveLength(1);
+    st.toggleDrumNote(36, 0);
+    expect(selectEditDrums(useStore.getState())).toHaveLength(0);
+
+    const hit = makeDrumNote(38, 1, 0.25, 0.8);
+    st.upsertDrumNote(hit);
+    expect(useStore.getState().selectedDrumNoteId).toBe(hit.id);
+    st.removeDrumNote(hit.id);
+    expect(selectEditDrums(useStore.getState())).toHaveLength(0);
+    expect(useStore.getState().selectedDrumNoteId).toBeNull();
+
+    st.setDrumsNotes([makeDrumNote(36, 0), makeDrumNote(42, 0.5), makeDrumNote(38, 1)]);
+    expect(selectEditDrums(useStore.getState())).toHaveLength(3);
+    st.undo();
+    expect(selectEditDrums(useStore.getState())).toHaveLength(0);
+    st.redo();
+    expect(selectEditDrums(useStore.getState())).toHaveLength(3);
+
+    st.clearDrums();
+    expect(selectEditDrums(useStore.getState())).toHaveLength(0);
+
+    st.setDrumsGrid(0.5);
+    st.setDrumsVisible(false);
+    st.setDrumsInstrument("drum-808");
+    expect(useStore.getState().drumsGrid).toBe(0.5);
+    expect(useStore.getState().drumsVisible).toBe(false);
+    expect(selectBlock(useStore.getState())!.drumsInstrument).toBe("drum-808");
+  });
+
+  it("CRUD e snap de bassline", () => {
+    const st = useStore.getState();
+    const b1 = makeBassNote(37, 0, 1, 0.85);
+    st.upsertBassNote(b1);
+    expect(useStore.getState().selectedBassNoteId).toBe(b1.id);
+
+    st.updateBassNote(b1.id, { duration: 2 });
+    expect(selectEditBassline(useStore.getState())[0].duration).toBe(2);
+
+    st.snapBlockBasslineToScale();
+    expect(selectEditBassline(useStore.getState())[0].pitch).toBe(36);
+
+    st.removeBassNote(b1.id);
+    expect(selectEditBassline(useStore.getState())).toHaveLength(0);
+    expect(useStore.getState().selectedBassNoteId).toBeNull();
+
+    st.upsertBassNote(makeBassNote(36, 0, 1));
+    st.clearBassline();
+    expect(selectEditBassline(useStore.getState())).toHaveLength(0);
+
+    st.setBasslineGrid(0.25);
+    st.setBasslineVisible(false);
+    st.setBassInstrument("slap-bass");
+    expect(useStore.getState().basslineGrid).toBe(0.25);
+    expect(useStore.getState().basslineVisible).toBe(false);
+    expect(selectBlock(useStore.getState())!.bassInstrument).toBe("slap-bass");
+  });
+
+  it("setTonic transpõe bassline e basslineEnding, mas NUNCA transpõe drums nem drumsEnding", () => {
+    const st = useStore.getState();
+    st.upsertBassNote(makeBassNote(36, 0, 1));
+    st.upsertDrumNote(makeDrumNote(36, 0));
+    st.setEditEnding(true);
+    st.upsertBassNote(makeBassNote(43, 0, 1));
+    st.upsertDrumNote(makeDrumNote(38, 0));
+    st.setEditEnding(false);
+
+    st.setTonic(2);
+    const b = selectBlock(useStore.getState())!;
+    expect(b.bassline!.map((n) => n.pitch)).toEqual([38]);
+    expect(b.basslineEnding!.map((n) => n.pitch)).toEqual([45]);
+    expect(b.drums!.map((n) => n.pitch)).toEqual([36]);
+    expect(b.drumsEnding!.map((n) => n.pitch)).toEqual([38]);
+  });
+
+  it("makeUnique clona drums, drumsEnding, bassline e basslineEnding com novos IDs", () => {
+    const st = useStore.getState();
+    st.upsertDrumNote(makeDrumNote(36, 0));
+    st.upsertBassNote(makeBassNote(36, 0, 1));
+    st.setEditEnding(true);
+    st.upsertDrumNote(makeDrumNote(38, 0));
+    st.upsertBassNote(makeBassNote(43, 0, 1));
+    st.setEditEnding(false);
+
+    st.addLinkedInstance(0);
+    st.makeUnique(1);
+    const blocks = Object.values(useStore.getState().song.blocks);
+    expect(blocks[0].drums![0].id).not.toBe(blocks[1].drums![0].id);
+    expect(blocks[0].drumsEnding![0].id).not.toBe(blocks[1].drumsEnding![0].id);
+    expect(blocks[0].bassline![0].id).not.toBe(blocks[1].bassline![0].id);
+    expect(blocks[0].basslineEnding![0].id).not.toBe(blocks[1].basslineEnding![0].id);
+  });
+
+  it("applyAIGeneration aplica chords + melody + drums + bassline em 1 passo de Undo/Redo", () => {
+    const st = useStore.getState();
+    const chord = makeChord(0, "maj", 4);
+    const mel = makeMelodyNote(60, 0, 1);
+    const drum = makeDrumNote(36, 0, 0.25);
+    const bass = makeBassNote(36, 0, 1);
+
+    st.applyAIGeneration({
+      chords: [chord],
+      melody: [mel],
+      drums: [drum],
+      bassline: [bass],
+      drumsInstrument: "drum-808",
+      bassInstrument: "synth-bass",
+    });
+
+    const b = selectBlock(useStore.getState())!;
+    expect(b.chords).toHaveLength(1);
+    expect(b.melody).toHaveLength(1);
+    expect(b.drums).toHaveLength(1);
+    expect(b.bassline).toHaveLength(1);
+    expect(b.drumsInstrument).toBe("drum-808");
+    expect(b.bassInstrument).toBe("synth-bass");
+
+    useStore.getState().undo();
+    const undone = selectBlock(useStore.getState())!;
+    expect(undone.chords).toHaveLength(0);
+    expect(undone.melody).toBeUndefined();
+    expect(undone.drums).toBeUndefined();
+    expect(undone.bassline).toBeUndefined();
+
+    useStore.getState().redo();
+    const redone = selectBlock(useStore.getState())!;
+    expect(redone.chords).toHaveLength(1);
+    expect(redone.melody).toHaveLength(1);
+    expect(redone.drums).toHaveLength(1);
+    expect(redone.bassline).toHaveLength(1);
+  });
+
+  it("ações em lote (setBlockMelody, setBlockBassline e remove*Notes) usam 1 único Undo/Redo", () => {
+    const st = useStore.getState();
+    const m1 = makeMelodyNote(60, 0, 1);
+    const m2 = makeMelodyNote(64, 1, 1);
+    const m3 = makeMelodyNote(67, 2, 1);
+    st.setBlockMelody([m1, m2, m3]);
+    expect(selectEditMelody(useStore.getState()).map((n) => n.id)).toEqual([m1.id, m2.id, m3.id]);
+
+    st.undo();
+    expect(selectEditMelody(useStore.getState())).toHaveLength(0);
+    st.redo();
+    expect(selectEditMelody(useStore.getState())).toHaveLength(3);
+
+    useStore.setState({ selectedMelodyNote: m2.id });
+    st.removeMelodyNotes([m1.id, m2.id]);
+    expect(selectEditMelody(useStore.getState()).map((n) => n.id)).toEqual([m3.id]);
+    expect(useStore.getState().selectedMelodyNote).toBeNull();
+    st.undo();
+    expect(selectEditMelody(useStore.getState())).toHaveLength(3);
+
+    const b1 = makeBassNote(36, 0, 1);
+    const b2 = makeBassNote(43, 1, 1);
+    st.setBlockBassline([b1, b2]);
+    expect(selectEditBassline(useStore.getState()).map((n) => n.id)).toEqual([b1.id, b2.id]);
+    st.undo();
+    expect(selectEditBassline(useStore.getState())).toHaveLength(0);
+    st.redo();
+    expect(selectEditBassline(useStore.getState())).toHaveLength(2);
+
+    useStore.setState({ selectedBassNoteId: b1.id });
+    st.removeBassNotes([b1.id, b2.id]);
+    expect(selectEditBassline(useStore.getState())).toHaveLength(0);
+    expect(useStore.getState().selectedBassNoteId).toBeNull();
+    st.undo();
+    expect(selectEditBassline(useStore.getState())).toHaveLength(2);
+
+    const d1 = makeDrumNote(36, 0);
+    const d2 = makeDrumNote(38, 1);
+    const d3 = makeDrumNote(42, 2);
+    st.setDrumsNotes([d1, d2, d3]);
+    useStore.setState({ selectedDrumNoteId: d2.id });
+    st.removeDrumNotes([d1.id, d2.id]);
+    expect(selectEditDrums(useStore.getState()).map((n) => n.id)).toEqual([d3.id]);
+    expect(useStore.getState().selectedDrumNoteId).toBeNull();
+    st.undo();
+    expect(selectEditDrums(useStore.getState())).toHaveLength(3);
+  });
+});

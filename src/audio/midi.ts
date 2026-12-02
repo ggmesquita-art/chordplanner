@@ -11,6 +11,10 @@ export type MidiSettings = {
   channel: number;
   /** Canal global 1–16 para a pista de melodia. */
   melodyChannel: number;
+  /** Canal global 1–16 para a pista de bateria (padrão: 10). */
+  drumsChannel?: number;
+  /** Canal global 1–16 para a pista de bassline (padrão: 3). */
+  bassChannel?: number;
   /** Compensação de latência em ms (positivo = atrasa o MIDI em relação ao áudio do navegador). */
   latencyMs: number;
   /** Silencia o som do navegador enquanto a saída MIDI está ativa. */
@@ -32,6 +36,8 @@ export const DEFAULT_MIDI: MidiSettings = {
   outputId: null,
   channel: 1,
   melodyChannel: 2,
+  drumsChannel: 10,
+  bassChannel: 3,
   latencyMs: 0,
   muteBrowser: true,
   inputEnabled: false,
@@ -126,6 +132,8 @@ export const activeOutputName = (): string | null => {
 export const midiMutesBrowser = () => midiActive() && settings.muteBrowser;
 export const midiChannel = () => settings.channel;
 export const midiMelodyChannel = () => settings.melodyChannel;
+export const midiDrumsChannel = () => settings.drumsChannel ?? 10;
+export const midiBassChannel = () => settings.bassChannel ?? 3;
 
 /** Converte um tempo do AudioContext em timestamp do `performance.now()` (base do Web MIDI). */
 export function toMidiTime(audioTime: number, ctx: AudioContext): number {

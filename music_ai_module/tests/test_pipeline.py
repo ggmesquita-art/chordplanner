@@ -16,6 +16,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from huggingface_hub.errors import GatedRepoError, HfHubHTTPError
+from midigpt import Bar, Note, Score, Track
 
 from music_ai_module.config import Settings, settings
 from music_ai_module.orchestrator import MusicAIOrchestrator
@@ -112,6 +113,59 @@ async def test_orchestrator_generate_inpaint(sample_request: GenerationRequest) 
 
 
 @pytest.mark.anyio
+async def test_orchestrator_drums_and_bass_pipeline() -> None:
+    orchestrator = MusicAIOrchestrator()
+    # 1. Full generation targeting CHORDS + BASS + DRUMS
+    req = GenerationRequest(
+        bpm=120,
+        camelot_key=CamelotKey._8B,
+        tonic_pc=0,
+        scale_id="major",
+        genre="rock",
+        section_lengths=[4],
+        target_tracks=[TrackRole.CHORDS, TrackRole.BASS, TrackRole.DRUMS],
+        model_name="yellow_small",
+        seed=42,
+    )
+    res = await orchestrator.generate(req)
+    assert res.success is True
+    roles = {t.role for t in res.tracks}
+    assert TrackRole.BASS in roles
+    assert TrackRole.DRUMS in roles
+    bass_tracks = [t for t in res.tracks if t.role == TrackRole.BASS]
+    drum_tracks = [t for t in res.tracks if t.role == TrackRole.DRUMS]
+    assert len(bass_tracks[0].notes) > 0
+    assert drum_tracks[0].program == 128
+    assert len(drum_tracks[0].notes) > 0
+
+    # 2. Inpainting targeting DRUMS even when input_tracks only has CHORDS
+    inpaint_drums_req = GenerationRequest(
+        bpm=120,
+        camelot_key=CamelotKey._8B,
+        tonic_pc=0,
+        scale_id="major",
+        genre="rock",
+        section_lengths=[4],
+        input_tracks=[
+            TrackInput(
+                role=TrackRole.CHORDS,
+                program=0,
+                notes=[NoteEvent(pitch=60, start_tick=0, end_tick=1920, velocity=80)],
+            )
+        ],
+        target_tracks=[TrackRole.DRUMS],
+        inpaint_range=InpaintRange(start_bar=1, end_bar=3, roles=[TrackRole.DRUMS]),
+        model_name="yellow_small",
+        seed=42,
+    )
+    res_inpaint = await orchestrator.generate(inpaint_drums_req)
+    assert res_inpaint.success is True
+    inpaint_drum_tracks = [t for t in res_inpaint.tracks if t.role == TrackRole.DRUMS]
+    assert len(inpaint_drum_tracks) == 1
+    assert len(inpaint_drum_tracks[0].notes) > 0
+
+
+@pytest.mark.anyio
 async def test_orchestrator_error_handling() -> None:
     orchestrator = MusicAIOrchestrator()
     # Mock LLMPlanner to raise an exception
@@ -130,6 +184,162 @@ async def test_orchestrator_error_handling() -> None:
         assert result.success is False
         assert "Simulated LLM synthesis failure" in result.message
         assert len(result.tracks) == 0
+
+
+@pytest.mark.anyio
+async def test_orchestrator_auto_repair_localized_inpaint() -> None:
+    orchestrator = MusicAIOrchestrator()
+    req = GenerationRequest(
+        bpm=120,
+        camelot_key=CamelotKey._8A,
+        tonic_pc=9,
+        scale_id="minor",
+        genre="pop",
+        section_lengths=[4],
+        target_tracks=[TrackRole.CHORDS, TrackRole.BASS],
+        auto_repair=True,
+        model_name="yellow_small",
+        seed=42,
+    )
+
+    good_chord_bar = Bar(
+        notes=[Note(pitch=p, velocity=80, onset_ticks=0, duration_ticks=1920) for p in (57, 60, 64)]
+    )
+    good_bass_bars = [
+        Bar(notes=[Note(pitch=p, velocity=85, onset_ticks=0, duration_ticks=1920)])
+        for p in (45, 41, 48, 43)
+    ]
+    # Bar 1 of CHORDS is silent -> localized failure
+    flawed_score = Score(
+        resolution=480,
+        tempo=500000,
+        tracks=[
+            Track(
+                bars=[good_chord_bar, Bar(notes=[]), good_chord_bar, good_chord_bar],
+                instrument=0,
+                track_type="melodic",
+            ),
+            Track(bars=good_bass_bars, instrument=33, track_type="melodic"),
+        ],
+    )
+    repaired_score = Score(
+        resolution=480,
+        tempo=500000,
+        tracks=[
+            Track(bars=[good_chord_bar for _ in range(4)], instrument=0, track_type="melodic"),
+            Track(bars=good_bass_bars, instrument=33, track_type="melodic"),
+        ],
+    )
+
+    with (
+        patch.object(
+            orchestrator.midi_gpt,
+            "accompany_candidates",
+            return_value=([flawed_score], [TrackRole.CHORDS, TrackRole.BASS]),
+        ),
+        patch.object(
+            orchestrator.midi_gpt,
+            "inpaint",
+            return_value=repaired_score,
+        ) as mock_inpaint,
+    ):
+        res = await orchestrator.generate(req)
+
+    assert res.success is True
+    assert res.validation_report is not None
+    assert res.validation_report.repair_applied is True
+    assert res.validation_report.repair_summary is not None
+    assert "Surgical inpaint" in res.validation_report.repair_summary
+    assert res.validation_report.candidates_evaluated == 2
+    assert res.validation_report.is_valid is True
+    mock_inpaint.assert_called_once()
+
+
+@pytest.mark.anyio
+async def test_orchestrator_auto_repair_global_retry_and_disabled() -> None:
+    orchestrator = MusicAIOrchestrator()
+    req = GenerationRequest(
+        bpm=120,
+        camelot_key=CamelotKey._8A,
+        tonic_pc=9,
+        scale_id="minor",
+        genre="pop",
+        section_lengths=[4],
+        target_tracks=[TrackRole.CHORDS, TrackRole.BASS],
+        auto_repair=True,
+        model_name="yellow_small",
+        seed=42,
+    )
+
+    empty_score = Score(
+        resolution=480,
+        tempo=500000,
+        tracks=[
+            Track(bars=[Bar(notes=[]) for _ in range(4)], instrument=0, track_type="melodic"),
+            Track(bars=[Bar(notes=[]) for _ in range(4)], instrument=33, track_type="melodic"),
+        ],
+    )
+    good_score = Score(
+        resolution=480,
+        tempo=500000,
+        tracks=[
+            Track(
+                bars=[
+                    Bar(notes=[Note(pitch=p, velocity=80, onset_ticks=0, duration_ticks=1920) for p in (57, 60, 64)])
+                    for _ in range(4)
+                ],
+                instrument=0,
+                track_type="melodic",
+            ),
+            Track(
+                bars=[
+                    Bar(notes=[Note(pitch=p, velocity=85, onset_ticks=0, duration_ticks=1920)])
+                    for p in (45, 41, 48, 43)
+                ],
+                instrument=33,
+                track_type="melodic",
+            ),
+        ],
+    )
+
+    with (
+        patch.object(
+            orchestrator.midi_gpt,
+            "accompany_candidates",
+            return_value=([empty_score], [TrackRole.CHORDS, TrackRole.BASS]),
+        ),
+        patch.object(
+            orchestrator.midi_gpt,
+            "accompany",
+            return_value=(good_score, [TrackRole.CHORDS, TrackRole.BASS]),
+        ) as mock_retry,
+    ):
+        res = await orchestrator.generate(req)
+
+    assert res.success is True
+    assert res.validation_report is not None
+    assert res.validation_report.repair_applied is True
+    assert res.validation_report.repair_summary is not None
+    assert "Global retry" in res.validation_report.repair_summary
+    assert res.validation_report.candidates_evaluated == 2
+    assert res.validation_report.is_valid is True
+    mock_retry.assert_called_once()
+
+    # With auto_repair=False, no retry/inpaint is attempted
+    no_repair_req = req.model_copy(update={"auto_repair": False})
+    with (
+        patch.object(
+            orchestrator.midi_gpt,
+            "accompany_candidates",
+            return_value=([empty_score], [TrackRole.CHORDS, TrackRole.BASS]),
+        ),
+        patch.object(orchestrator.midi_gpt, "accompany") as mock_no_retry,
+    ):
+        res_no = await orchestrator.generate(no_repair_req)
+    assert res_no.validation_report is not None
+    assert res_no.validation_report.repair_applied is False
+    assert res_no.validation_report.candidates_evaluated == 1
+    mock_no_retry.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

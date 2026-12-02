@@ -27,8 +27,10 @@ from music_ai_module.schemas import (
     GeneratedTrack,
     GenerationRequest,
     GenerationResult,
+    InpaintRange,
     TheoreticalPlan,
     TrackRole,
+    ValidationReport,
 )
 from music_ai_module.symbolic_engine.llm_planner import LLMPlanner, parse_chord_symbol
 from music_ai_module.symbolic_engine.primer_builder import PrimerBuilder
@@ -118,7 +120,15 @@ class MusicAIOrchestrator:
             except Exception as exc:
                 logger.warning("Failed to encode primer MIDI to base64: %s", exc)
 
-            # 3. Inference: Inpainting or Accompaniment
+            # 3. Inference: Inpainting or Accompaniment + 4. Symbolic Validation & Auto-Repair
+            effective_target_roles = list(request.target_tracks)
+            if request.generate_melody and TrackRole.MELODY not in effective_target_roles:
+                effective_target_roles.append(TrackRole.MELODY)
+            if not effective_target_roles and plan.target_roles_order:
+                effective_target_roles = list(plan.target_roles_order)
+            if not effective_target_roles:
+                effective_target_roles = [TrackRole.CHORDS, TrackRole.BASS]
+
             if request.inpaint_range is not None:
                 primer_roles = self.midi_gpt._infer_track_roles(primer_score, request)
                 generated_score = self.midi_gpt.inpaint(
@@ -130,16 +140,181 @@ class MusicAIOrchestrator:
                     plan=plan,
                 )
                 generated_roles = primer_roles
+                inpaint_targets = list(request.inpaint_range.roles) or effective_target_roles
+                validation_report = self.symbolic_validator.validate_score(
+                    generated_score,
+                    plan,
+                    track_roles=generated_roles,
+                    target_roles=inpaint_targets,
+                    groove_style=plan.groove_style,
+                )
             else:
-                input_score = user_score if len(user_score.tracks) > 0 else primer_score
-                generated_score, generated_roles = self.midi_gpt.accompany(
-                    score=input_score,
+                candidates, generated_roles = self.midi_gpt.accompany_candidates(
+                    score=user_score,
                     request=request,
                     plan=plan,
+                    primer_score=primer_score,
+                )
+                candidates_evaluated = len(candidates)
+
+                best_score = candidates[0]
+                best_report: Optional[ValidationReport] = None
+                best_rank = (-1.0, -1.0)
+                for cand in candidates:
+                    cand_report = self.symbolic_validator.validate_score(
+                        cand,
+                        plan,
+                        track_roles=generated_roles,
+                        target_roles=effective_target_roles,
+                        groove_style=plan.groove_style,
+                    )
+                    rank = (
+                        cand_report.overall_score,
+                        cand_report.scale_adherence + cand_report.voice_leading_score,
+                    )
+                    if best_report is None or rank > best_rank:
+                        best_rank = rank
+                        best_score = cand
+                        best_report = cand_report
+
+                assert best_report is not None
+                repair_applied = False
+                repair_summary: Optional[str] = None
+
+                target_set = set(effective_target_roles)
+                target_failed_roles = [
+                    r for r in best_report.failed_roles if r in target_set
+                ]
+                has_target_issue = bool(target_failed_roles) or (
+                    len(best_report.failed_roles) == 0
+                    and (not best_report.is_valid or len(best_report.failed_bars) > 0)
                 )
 
-            # 4. Symbolic Validation
-            validation_report = self.symbolic_validator.validate_score(generated_score, plan)
+                if request.auto_repair and has_target_issue:
+                    total_bars_est = plan.total_bars or max(
+                        (len(t.bars) for t in best_score.tracks), default=4
+                    )
+                    failed_bars = sorted(
+                        {b for b in best_report.failed_bars if 0 <= b < total_bars_est}
+                    )
+                    repair_roles = list(target_failed_roles)
+                    if failed_bars and not repair_roles:
+                        repair_roles = [
+                            r
+                            for r in generated_roles
+                            if r in target_set and r != TrackRole.DRUMS
+                        ] or [r for r in effective_target_roles if r in set(generated_roles)]
+
+                    max_local_bars = max(1, total_bars_est // 2)
+                    is_localized = (
+                        bool(failed_bars)
+                        and len(failed_bars) <= max_local_bars
+                        and (max(failed_bars) - min(failed_bars) + 1) <= max_local_bars
+                        and bool(repair_roles)
+                    )
+
+                    repair_temp = max(0.65, float(request.temperature) - 0.15)
+                    if is_localized:
+                        start_b = min(failed_bars)
+                        end_b = max(failed_bars) + 1
+                        repair_req = request.model_copy(
+                            update={
+                                "temperature": repair_temp,
+                                "num_candidates": 1,
+                                "inpaint_range": InpaintRange(
+                                    start_bar=start_b,
+                                    end_bar=end_b,
+                                    roles=repair_roles,
+                                ),
+                            }
+                        )
+                        try:
+                            repaired_score = self.midi_gpt.inpaint(
+                                score=best_score,
+                                track_roles=generated_roles,
+                                start_bar=start_b,
+                                end_bar=end_b,
+                                request=repair_req,
+                                plan=plan,
+                            )
+                            candidates_evaluated += 1
+                            new_report = self.symbolic_validator.validate_score(
+                                repaired_score,
+                                plan,
+                                track_roles=generated_roles,
+                                target_roles=effective_target_roles,
+                                groove_style=plan.groove_style,
+                            )
+                            if new_report.overall_score > best_report.overall_score:
+                                repair_summary = (
+                                    f"Surgical inpaint on bars {start_b}..{end_b - 1} "
+                                    f"({[r.value for r in repair_roles]}) improved score "
+                                    f"from {best_report.overall_score:.3f} to {new_report.overall_score:.3f}"
+                                )
+                                best_score = repaired_score
+                                best_report = new_report
+                                repair_applied = True
+                            else:
+                                repair_summary = (
+                                    f"Surgical inpaint attempted on bars {start_b}..{end_b - 1} "
+                                    f"({new_report.overall_score:.3f} <= {best_report.overall_score:.3f}); "
+                                    "kept original"
+                                )
+                        except Exception as exc:
+                            logger.warning("Surgical auto-repair inpaint failed: %s", exc)
+                    else:
+                        retry_seed = (
+                            (int(request.seed) + 101) if request.seed is not None else 101
+                        )
+                        retry_req = request.model_copy(
+                            update={
+                                "temperature": repair_temp,
+                                "seed": retry_seed,
+                                "num_candidates": 1,
+                            }
+                        )
+                        try:
+                            retry_score, retry_roles = self.midi_gpt.accompany(
+                                score=user_score,
+                                request=retry_req,
+                                plan=plan,
+                                primer_score=primer_score,
+                            )
+                            candidates_evaluated += 1
+                            new_report = self.symbolic_validator.validate_score(
+                                retry_score,
+                                plan,
+                                track_roles=retry_roles,
+                                target_roles=effective_target_roles,
+                                groove_style=plan.groove_style,
+                            )
+                            if new_report.overall_score > best_report.overall_score:
+                                repair_summary = (
+                                    f"Global retry (temp={repair_temp:.2f}, seed={retry_seed}) "
+                                    f"improved score from {best_report.overall_score:.3f} "
+                                    f"to {new_report.overall_score:.3f}"
+                                )
+                                best_score = retry_score
+                                generated_roles = retry_roles
+                                best_report = new_report
+                                repair_applied = True
+                            else:
+                                repair_summary = (
+                                    f"Global retry attempted "
+                                    f"({new_report.overall_score:.3f} <= {best_report.overall_score:.3f}); "
+                                    "kept original"
+                                )
+                        except Exception as exc:
+                            logger.warning("Global auto-repair retry failed: %s", exc)
+
+                generated_score = best_score
+                validation_report = best_report.model_copy(
+                    update={
+                        "candidates_evaluated": candidates_evaluated,
+                        "repair_applied": repair_applied,
+                        "repair_summary": repair_summary,
+                    }
+                )
 
             # 5. Conversion to App tracks
             tracks = self.app_importer.score_to_app_tracks(

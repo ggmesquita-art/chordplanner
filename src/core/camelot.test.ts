@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { makeBassNote } from "./bassline";
 import { makeChord, makeRest } from "./chords";
+import { makeDrumNote } from "./drums";
 import { makeMelodyNote } from "./melody";
 import {
   AI_PPQ,
@@ -8,6 +10,10 @@ import {
   toCamelotCode,
   fromCamelotCode,
   camelotNeighbors,
+  basslineToNoteEvents,
+  noteEventsToBassline,
+  drumsToNoteEvents,
+  noteEventsToDrums,
   melodyToNoteEvents,
   noteEventsToMelody,
   chordsToSymbolList,
@@ -322,5 +328,78 @@ describe("Conversão de Cifras e Reconhecimento Harmônico", () => {
 
     const symbols = chordsToSymbolList(chords);
     expect(symbols).toEqual(["C/E"]);
+  });
+});
+
+describe("Bassline e Bateria GM ↔ AINoteEvent (Round-trip e Invariantes)", () => {
+  it("converte bassline para eventos e reconstrói com clamp 24..64, velocity e monofonia", () => {
+    const bass = [
+      makeBassNote(36, 0, 1, 0.85),
+      makeBassNote(43, 1, 1, 0.75),
+      makeBassNote(40, 2, 2, 0.9),
+    ];
+
+    const events = basslineToNoteEvents(bass, AI_PPQ);
+    expect(events).toEqual([
+      { pitch: 36, start_tick: 0, end_tick: 480, velocity: Math.round(0.85 * 127) },
+      { pitch: 43, start_tick: 480, end_tick: 960, velocity: Math.round(0.75 * 127) },
+      { pitch: 40, start_tick: 960, end_tick: 1920, velocity: Math.round(0.9 * 127) },
+    ]);
+
+    const restored = noteEventsToBassline(events, AI_PPQ, 0.25);
+    expect(restored.map((n) => [n.pitch, n.start, n.duration])).toEqual([
+      [36, 0, 1],
+      [43, 1, 1],
+      [40, 2, 2],
+    ]);
+
+    // Clamping de pitch (24..64), velocity (0.05..1) e invariante monofônica
+    const extreme: AINoteEvent[] = [
+      { pitch: 12, start_tick: 0, end_tick: 960, velocity: 1 },
+      { pitch: 80, start_tick: 480, end_tick: 1440, velocity: 127 },
+    ];
+    const clamped = noteEventsToBassline(extreme, AI_PPQ, 0.25);
+    expect(clamped).toHaveLength(2);
+    expect(clamped[0].pitch).toBe(24);
+    expect(clamped[0].duration).toBe(1);
+    expect(clamped[0].velocity).toBeGreaterThanOrEqual(0.05);
+    expect(clamped[1].pitch).toBe(64);
+    expect(clamped[1].start).toBe(1);
+    expect(clamped[1].velocity).toBe(1);
+  });
+
+  it("converte bateria GM preservando polifonia simultânea (kick + hihat + snare), faixa 35..81 e duração [0.125, 2]", () => {
+    const hits = [
+      makeDrumNote(36, 0, 0.25, 0.95), // Kick no tempo 0
+      makeDrumNote(42, 0, 0.25, 0.7),  // Closed HH no tempo 0
+      makeDrumNote(38, 1, 0.25, 0.9),  // Snare no tempo 1
+      makeDrumNote(42, 1, 0.25, 0.7),  // Closed HH no tempo 1
+      makeDrumNote(49, 0, 1.0, 0.85),  // Crash no tempo 0
+    ];
+
+    const events = drumsToNoteEvents(hits, AI_PPQ);
+    expect(events).toHaveLength(5);
+
+    const restored = noteEventsToDrums(events, AI_PPQ, 0.25);
+    expect(restored).toHaveLength(5);
+    // Tempo 0 mantém os 3 hits simultâneos (36, 42, 49)
+    const beat0 = restored.filter((n) => n.start === 0).map((n) => n.pitch);
+    expect(beat0).toEqual([36, 42, 49]);
+    // Tempo 1 mantém os 2 hits simultâneos (38, 42)
+    const beat1 = restored.filter((n) => n.start === 1).map((n) => n.pitch);
+    expect(beat1).toEqual([38, 42]);
+
+    // Ignora notas fora do mapa GM (35..81) e clampa duração em [0.125, 2]
+    const mixed: AINoteEvent[] = [
+      { pitch: 20, start_tick: 0, end_tick: 480, velocity: 80 },
+      { pitch: 90, start_tick: 0, end_tick: 480, velocity: 80 },
+      { pitch: 35, start_tick: 0, end_tick: 2400, velocity: 1 }, // 5 tempos -> clampa para 2
+      { pitch: 81, start_tick: 480, end_tick: 500, velocity: 127 }, // 20 ticks -> 0.125 ou step
+    ];
+    const filtered = noteEventsToDrums(mixed, AI_PPQ, 0.125);
+    expect(filtered.map((n) => n.pitch)).toEqual([35, 81]);
+    expect(filtered[0].duration).toBe(2);
+    expect(filtered[0].velocity).toBeGreaterThanOrEqual(0.05);
+    expect(filtered[1].duration).toBeGreaterThanOrEqual(0.125);
   });
 });

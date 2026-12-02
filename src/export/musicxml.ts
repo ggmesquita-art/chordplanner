@@ -136,6 +136,8 @@ function part(id: string, kind: PartKind, segments: Segment[], hasMelody: boolea
 
       if (kind === "melody") {
         for (const cell of melodyBarCells(seg.melodyBars[bi], seg.meter)) m.push(...melodyCellXml(cell, spellFor, tracker));
+      } else if (kind === "bass" && seg.hasExplicitBass) {
+        for (const cell of melodyBarCells(seg.bassBars[bi], seg.meter)) m.push(...melodyCellXml(cell, spellFor, tracker));
       } else {
         for (const cell of barCells(bar, seg.meter)) m.push(...cellXml(cell, kind, spellFor, tracker));
       }

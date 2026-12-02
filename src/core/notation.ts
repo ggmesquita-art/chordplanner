@@ -6,7 +6,7 @@ import { isRest, type Chord } from "./chords";
 import { chordIntervals, chordSymbol, type Modifier } from "./modifiers";
 import { makeSpeller, mod12, type PitchClass, type Speller } from "./pitch";
 import { getScale, pitchSet } from "./scales";
-import { blockBpm, expandArrangement, type Block, type Song, type TimedMelodyNote } from "./song";
+import { blockBpm, expandArrangement, type Block, type Song, type TimedBassNote, type TimedMelodyNote } from "./song";
 import type { Meter } from "./timeline";
 import { voiceChord } from "./voicing";
 
@@ -414,6 +414,8 @@ export type Segment = {
   bars: Bar[];
   melodyBars: MelodyBar[];
   hasMelody: boolean;
+  bassBars: MelodyBar[];
+  hasExplicitBass: boolean;
 };
 
 /**
@@ -429,6 +431,13 @@ export function buildSegments(song: Song, opts: NotationOptions = {}): Segment[]
     const list = melByPass.get(k);
     if (list) list.push(m);
     else melByPass.set(k, [m]);
+  }
+  const bassByPass = new Map<string, TimedBassNote[]>();
+  for (const b of expanded.bassEvents) {
+    const k = `${b.itemIndex}:${b.repetition}`;
+    const list = bassByPass.get(k);
+    if (list) list.push(b);
+    else bassByPass.set(k, [b]);
   }
 
   const segments: Segment[] = [];
@@ -447,7 +456,16 @@ export function buildSegments(song: Song, opts: NotationOptions = {}): Segment[]
       first.meter[0],
       bars.length,
     );
-    while (bars.length < melodyBars.length) bars.push({ pieces: [] });
+    const passBass = bassByPass.get(current.key) ?? [];
+    const bassBars = splitMelodyBars(
+      passBass.map((b) => ({ pitch: b.note.pitch, start: b.blockBeat, beats: b.beats })),
+      first.meter[0],
+      bars.length,
+    );
+    const maxBars = Math.max(bars.length, melodyBars.length, bassBars.length);
+    while (bars.length < maxBars) bars.push({ pieces: [] });
+    while (melodyBars.length < maxBars) melodyBars.push({ pieces: [] });
+    while (bassBars.length < maxBars) bassBars.push({ pieces: [] });
     segments.push({
       itemIndex: first.itemIndex,
       repetition: first.repetition,
@@ -462,6 +480,8 @@ export function buildSegments(song: Song, opts: NotationOptions = {}): Segment[]
       bars,
       melodyBars,
       hasMelody: passMelody.length > 0,
+      bassBars,
+      hasExplicitBass: passBass.length > 0,
     });
     current = null;
   };

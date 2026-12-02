@@ -5,19 +5,25 @@ import { isRest } from "../../core/chords";
 import { chordSymbol } from "../../core/modifiers";
 import { blockMeter, endingCut, expandArrangement, expandRegion, playbackBeatAtSec } from "../../core/song";
 import { arrangementLayout } from "../../core/view";
-import { selectBlock, selectRegion, useStore } from "../../state/store";
+import { selectBlock, selectRegion, useStore, type TrackLaneId } from "../../state/store";
 import { Arrangement } from "../Arrangement/Arrangement";
+import { BasslineTrack } from "../Bassline/BasslineTrack";
+import { DrumsTrack } from "../Drums/DrumsTrack";
 import { MelodyTrack } from "../Melody/MelodyTrack";
 import { DEFAULT_PX_PER_BEAT, LANE_GUTTER_PX, fitPxPerBeat, laneTotalBeats, nextZoom } from "../Melody/timelineLayout";
 import { Progression } from "../Progression/Progression";
 import { useSpeller } from "../hooks";
 
-/** Painel inferior de 3 camadas: Arranjo → Melodia → Acordes, com divisor arrastável e agulha contínua. */
+/** Painel inferior de 5 pistas reordenáveis com Scroll & Zoom Locked e agulha contínua. */
 export function Dock() {
   const song = useStore((s) => s.song);
   const selectedItem = useStore((s) => s.selectedItem);
   const block = useStore((s) => selectBlock(s));
+  const trackOrder = useStore((s) => s.trackOrder);
+  const timelineZoom = useStore((s) => s.timelineZoom);
   const melodyVisible = useStore((s) => s.melodyVisible);
+  const drumsVisible = useStore((s) => s.drumsVisible);
+  const basslineVisible = useStore((s) => s.basslineVisible);
   const timelineFit = useStore((s) => s.timelineFit);
   const dockPanels = useStore((s) => s.dockPanels);
   const editEnding = useStore((s) => s.editEnding);
@@ -25,43 +31,104 @@ export function Dock() {
   const loop = useStore((s) => s.loop);
   const playScope = useStore((s) => s.playScope);
   const region = useStore(useShallow((s) => (s.playScope === "region" ? selectRegion(s) : null)));
-  const { setDock, setMelodyVisible, setTimelineFit, setDockPanel, toggleDockPanel } = useStore.getState();
+  const {
+    setDock,
+    setTrackOrder,
+    setTimelineZoom,
+    setMelodyVisible,
+    setDrumsVisible,
+    setBasslineVisible,
+    setTimelineFit,
+    setDockPanel,
+    toggleDockPanel,
+  } = useStore.getState();
 
-  const [pxPerBeat, setPxPerBeat] = useState(DEFAULT_PX_PER_BEAT);
   const [viewportWidth, setViewportWidth] = useState(0);
   const [dockHeight, setDockHeight] = useState<number | null>(null);
   const [focusMelody, setFocusMelody] = useState(false);
 
-  const anyExpanded = dockPanels.arrangement || (melodyVisible && dockPanels.melody) || dockPanels.progression;
+  const pxPerBeat = timelineZoom || DEFAULT_PX_PER_BEAT;
+  const anyExpanded =
+    (!focusMelody && dockPanels.arrangement) ||
+    (melodyVisible && dockPanels.melody) ||
+    (!focusMelody && dockPanels.progression) ||
+    (!focusMelody && drumsVisible && dockPanels.drums) ||
+    (!focusMelody && basslineVisible && dockPanels.bassline);
   const appliedHeight = anyExpanded ? dockHeight : null;
 
   const dockRef = useRef<HTMLDivElement>(null);
+  const arrangementScrollRef = useRef<HTMLDivElement | null>(null);
   const melodyScrollRef = useRef<HTMLDivElement | null>(null);
   const chordScrollRef = useRef<HTMLDivElement | null>(null);
+  const drumsScrollRef = useRef<HTMLDivElement | null>(null);
+  const basslineScrollRef = useRef<HTMLDivElement | null>(null);
+
   const melodyNeedleRef = useRef<HTMLDivElement | null>(null);
   const chordNeedleRef = useRef<HTMLDivElement | null>(null);
+  const drumsNeedleRef = useRef<HTMLDivElement | null>(null);
+  const basslineNeedleRef = useRef<HTMLDivElement | null>(null);
+
+  const syncingRef = useRef(false);
+  const programmaticScrollRef = useRef<Partial<Record<TrackLaneId, number>>>({});
   const resizeRef = useRef<{ y0: number; h0: number; pointerId: number; el: HTMLElement } | null>(null);
+
+  const scrollRefs: Record<TrackLaneId, React.RefObject<HTMLDivElement | null>> = {
+    arrangement: arrangementScrollRef,
+    melody: melodyScrollRef,
+    chords: chordScrollRef,
+    drums: drumsScrollRef,
+    bassline: basslineScrollRef,
+  };
 
   const meter = block ? blockMeter(song, block) : song.meter;
   const totalBeats = block ? laneTotalBeats(block, meter, editEnding) : meter[0] * 4;
   const cut = block && editEnding ? endingCut(block, meter) : 0;
-  const hasGutter = melodyVisible && dockPanels.melody;
-  const gutterPx = hasGutter ? LANE_GUTTER_PX : 0;
+  const hasAxisLane =
+    (melodyVisible && dockPanels.melody) ||
+    (!focusMelody && drumsVisible && dockPanels.drums) ||
+    (!focusMelody && basslineVisible && dockPanels.bassline);
+  const gutterPx = hasAxisLane ? LANE_GUTTER_PX : 0;
   const effectivePxPerBeat = fitPxPerBeat(pxPerBeat, totalBeats, viewportWidth, gutterPx, timelineFit);
   const isFitted = timelineFit && effectivePxPerBeat < pxPerBeat;
 
+  const handleZoom = (dir: -1 | 1) => {
+    if (timelineFit) setTimelineFit(false);
+    setTimelineZoom(nextZoom(pxPerBeat, dir));
+  };
+
+  useEffect(() => {
+    const el = dockRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      if (e.deltaY === 0) return;
+      const s = useStore.getState();
+      if (s.timelineFit) s.setTimelineFit(false);
+      s.setTimelineZoom(nextZoom(s.timelineZoom || DEFAULT_PX_PER_BEAT, e.deltaY < 0 ? 1 : -1));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+
   useLayoutEffect(() => {
     const measure = () => {
-      const melW = hasGutter ? (melodyScrollRef.current?.clientWidth ?? 0) : 0;
-      const chW = dockPanels.progression ? (chordScrollRef.current?.clientWidth ?? 0) : 0;
-      const next = melW || chW;
+      const melW = melodyVisible && dockPanels.melody ? (melodyScrollRef.current?.clientWidth ?? 0) : 0;
+      const drmW = !focusMelody && drumsVisible && dockPanels.drums ? (drumsScrollRef.current?.clientWidth ?? 0) : 0;
+      const basW = !focusMelody && basslineVisible && dockPanels.bassline ? (basslineScrollRef.current?.clientWidth ?? 0) : 0;
+      const chW = !focusMelody && dockPanels.progression ? (chordScrollRef.current?.clientWidth ?? 0) : 0;
+      const arrW = !focusMelody && dockPanels.arrangement ? (arrangementScrollRef.current?.clientWidth ?? 0) : 0;
+      const next = melW || drmW || basW || chW || arrW;
       if (next > 0) setViewportWidth((prev) => (prev === next ? prev : next));
     };
     measure();
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
     if (ro) {
+      if (arrangementScrollRef.current) ro.observe(arrangementScrollRef.current);
       if (melodyScrollRef.current) ro.observe(melodyScrollRef.current);
       if (chordScrollRef.current) ro.observe(chordScrollRef.current);
+      if (drumsScrollRef.current) ro.observe(drumsScrollRef.current);
+      if (basslineScrollRef.current) ro.observe(basslineScrollRef.current);
       if (dockRef.current) ro.observe(dockRef.current);
     }
     window.addEventListener("resize", measure);
@@ -69,18 +136,92 @@ export function Dock() {
       ro?.disconnect();
       window.removeEventListener("resize", measure);
     };
-  }, [hasGutter, dockPanels.progression, melodyVisible, focusMelody, timelineFit]);
+  }, [
+    trackOrder,
+    dockPanels.arrangement,
+    dockPanels.melody,
+    dockPanels.progression,
+    dockPanels.drums,
+    dockPanels.bassline,
+    melodyVisible,
+    drumsVisible,
+    basslineVisible,
+    focusMelody,
+    timelineFit,
+  ]);
 
   useEffect(() => {
     if (!isFitted) return;
-    if (melodyScrollRef.current) melodyScrollRef.current.scrollLeft = 0;
-    if (chordScrollRef.current) chordScrollRef.current.scrollLeft = 0;
+    for (const el of [
+      arrangementScrollRef.current,
+      melodyScrollRef.current,
+      chordScrollRef.current,
+      drumsScrollRef.current,
+      basslineScrollRef.current,
+    ]) {
+      if (el) el.scrollLeft = 0;
+    }
   }, [isFitted, effectivePxPerBeat, totalBeats]);
 
-  const syncScroll = (source: "melody" | "chords", scrollLeft: number) => {
-    const target = source === "melody" ? chordScrollRef.current : melodyScrollRef.current;
-    if (!target || Math.abs(target.scrollLeft - scrollLeft) < 2) return;
-    target.scrollLeft = scrollLeft;
+  const syncScroll = (source: TrackLaneId, scrollLeft: number) => {
+    if (syncingRef.current) return;
+    const expected = programmaticScrollRef.current[source];
+    if (expected !== undefined && Math.abs(scrollLeft - expected) <= 2) {
+      delete programmaticScrollRef.current[source];
+      return;
+    }
+    delete programmaticScrollRef.current[source];
+
+    syncingRef.current = true;
+    try {
+      const timeLaneIds: TrackLaneId[] = ["melody", "chords", "drums", "bassline"];
+      const sourceEl = scrollRefs[source].current;
+      const sourceMax = sourceEl ? Math.max(0, sourceEl.scrollWidth - sourceEl.clientWidth) : 0;
+
+      const applyTargetScroll = (id: TrackLaneId, target: HTMLDivElement, desired: number) => {
+        if (Math.abs(target.scrollLeft - desired) < 1) return;
+        const prev = target.scrollLeft;
+        target.scrollLeft = desired;
+        const clamped = target.scrollLeft;
+        if (Math.abs(clamped - prev) >= 1) programmaticScrollRef.current[id] = clamped;
+        else delete programmaticScrollRef.current[id];
+      };
+
+      if (source === "arrangement") {
+        const arrRatio = sourceMax > 0 ? Math.max(0, Math.min(1, scrollLeft / sourceMax)) : 0;
+        const firstLane = timeLaneIds.map((id) => scrollRefs[id].current).find((el) => !!el);
+        const laneMax = firstLane ? Math.max(0, firstLane.scrollWidth - firstLane.clientWidth) : 0;
+        const targetScroll = laneMax > 0 && sourceMax > 0 ? Math.round(arrRatio * laneMax) : scrollLeft;
+        for (const id of timeLaneIds) {
+          const target = scrollRefs[id].current;
+          if (!target) continue;
+          applyTargetScroll(id, target, targetScroll);
+        }
+      } else {
+        for (const id of timeLaneIds) {
+          if (id === source) continue;
+          const target = scrollRefs[id].current;
+          if (!target) continue;
+          applyTargetScroll(id, target, scrollLeft);
+        }
+        const arrEl = arrangementScrollRef.current;
+        if (arrEl) {
+          const arrMax = Math.max(0, arrEl.scrollWidth - arrEl.clientWidth);
+          if (arrMax > 0) {
+            const rawDesired =
+              sourceMax > 0
+                ? Math.round(Math.max(0, Math.min(1, scrollLeft / sourceMax)) * arrMax)
+                : scrollLeft;
+            const desired = Math.max(0, Math.min(arrMax, rawDesired));
+            applyTargetScroll("arrangement", arrEl, desired);
+          } else {
+            delete programmaticScrollRef.current.arrangement;
+          }
+        }
+      }
+    } finally {
+      syncingRef.current = false;
+    }
   };
 
   const expanded = useMemo(() => {
@@ -90,10 +231,16 @@ export function Dock() {
     return expandArrangement(song, only);
   }, [playing, region, song, selectedItem, playScope]);
 
-  // Agulha vertical contínua em 60fps cruzando Melodia e Acordes.
+  // Agulha vertical contínua em 60fps cruzando Melodia, Acordes, Bateria e Bassline.
   useEffect(() => {
+    const allNeedles = () => [
+      melodyNeedleRef.current,
+      chordNeedleRef.current,
+      drumsNeedleRef.current,
+      basslineNeedleRef.current,
+    ];
     const hideNeedles = () => {
-      for (const el of [melodyNeedleRef.current, chordNeedleRef.current]) {
+      for (const el of allNeedles()) {
         if (el) el.style.display = "none";
       }
     };
@@ -121,7 +268,7 @@ export function Dock() {
           }
         }
       }
-      for (const el of [melodyNeedleRef.current, chordNeedleRef.current]) {
+      for (const el of allNeedles()) {
         if (!el) continue;
         if (show) {
           el.style.display = "block";
@@ -146,13 +293,252 @@ export function Dock() {
     if (r.el.hasPointerCapture?.(r.pointerId)) r.el.releasePointerCapture(r.pointerId);
   };
 
+  const globalZoomControls = (
+    <div className="zoom-controls" role="group" aria-label="Zoom global">
+      <button
+        type="button"
+        className="icon-btn tiny"
+        onClick={() => handleZoom(-1)}
+        aria-label="Diminuir zoom global"
+        title="Diminuir zoom horizontal (Ctrl+-)"
+      >
+        −
+      </button>
+      <span className="mono muted small" title="Escala horizontal global em pixels por tempo">
+        {Math.round(effectivePxPerBeat)}px
+      </span>
+      <button
+        type="button"
+        className="icon-btn tiny"
+        onClick={() => handleZoom(1)}
+        aria-label="Aumentar zoom global"
+        title="Aumentar zoom horizontal (Ctrl++)"
+      >
+        +
+      </button>
+    </div>
+  );
+
+  const arrangementExtra = (
+    <div className="dock-controls">
+      <label
+        className="check small"
+        title="Ajusta automaticamente todas as pistas à área visível quando excederem o tamanho do painel, sem rolagem horizontal"
+      >
+        <input
+          type="checkbox"
+          checked={timelineFit}
+          onChange={(e) => setTimelineFit(e.target.checked)}
+        />
+        Ajustar na área visível
+      </label>
+      {globalZoomControls}
+      <button
+        type="button"
+        className={`btn small ${melodyVisible ? "primary" : ""}`}
+        aria-pressed={melodyVisible}
+        onClick={() => {
+          const next = !melodyVisible;
+          setMelodyVisible(next);
+          if (next) setDockPanel("melody", true);
+          else setFocusMelody(false);
+        }}
+        title="Mostrar ou ocultar a pista de melodia"
+      >
+        🎵 Melodia
+      </button>
+      <button
+        type="button"
+        className={`btn small ${drumsVisible ? "primary" : ""}`}
+        aria-pressed={drumsVisible}
+        onClick={() => {
+          const next = !drumsVisible;
+          setDrumsVisible(next);
+          if (next) setDockPanel("drums", true);
+        }}
+        title="Mostrar ou ocultar a pista de bateria"
+      >
+        🥁 Bateria
+      </button>
+      <button
+        type="button"
+        className={`btn small ${basslineVisible ? "primary" : ""}`}
+        aria-pressed={basslineVisible}
+        onClick={() => {
+          const next = !basslineVisible;
+          setBasslineVisible(next);
+          if (next) setDockPanel("bassline", true);
+        }}
+        title="Mostrar ou ocultar a pista de bassline"
+      >
+        🎸 Bassline
+      </button>
+      <button
+        type="button"
+        className="btn small dock-toggle"
+        onClick={() => setDock("compact")}
+        title="Compactar: mostra só o acompanhamento, por cima da roda"
+      >
+        ▾ Compactar
+      </button>
+    </div>
+  );
+
+  const isTrackVisible = (id: TrackLaneId): boolean => {
+    switch (id) {
+      case "arrangement":
+      case "chords":
+        return !focusMelody;
+      case "melody":
+        return melodyVisible;
+      case "drums":
+        return !focusMelody && drumsVisible;
+      case "bassline":
+        return !focusMelody && basslineVisible;
+    }
+  };
+
+  const visibleOrder = trackOrder.filter(isTrackVisible);
+
+  const moveVisibleTrack = (id: TrackLaneId, dir: -1 | 1) => {
+    const visibleIdx = visibleOrder.indexOf(id);
+    const neighborId = visibleOrder[visibleIdx + dir];
+    if (visibleIdx < 0 || !neighborId) return;
+    const idxA = trackOrder.indexOf(id);
+    const idxB = trackOrder.indexOf(neighborId);
+    if (idxA < 0 || idxB < 0) return;
+    const nextOrder = [...trackOrder];
+    nextOrder[idxA] = neighborId;
+    nextOrder[idxB] = id;
+    setTrackOrder(nextOrder);
+  };
+
+  const renderTrack = (id: TrackLaneId) => {
+    if (!isTrackVisible(id)) return null;
+    const visibleIdx = visibleOrder.indexOf(id);
+    const canMoveUp = visibleIdx > 0;
+    const canMoveDown = visibleIdx >= 0 && visibleIdx < visibleOrder.length - 1;
+    const onMoveUp = () => moveVisibleTrack(id, -1);
+    const onMoveDown = () => moveVisibleTrack(id, 1);
+
+    switch (id) {
+      case "arrangement":
+        return (
+          <Arrangement
+            key="arrangement"
+            pxPerBeat={effectivePxPerBeat}
+            basePxPerBeat={pxPerBeat}
+            timelineFit={timelineFit}
+            leftGutter={hasAxisLane}
+            scrollRef={arrangementScrollRef}
+            onScrollSync={(x) => syncScroll("arrangement", x)}
+            collapsed={!dockPanels.arrangement}
+            onToggleCollapse={() => toggleDockPanel("arrangement")}
+            onMoveUp={onMoveUp}
+            onMoveDown={onMoveDown}
+            canMoveUp={canMoveUp}
+            canMoveDown={canMoveDown}
+            extra={arrangementExtra}
+          />
+        );
+      case "melody":
+        return (
+          <MelodyTrack
+            key="melody"
+            pxPerBeat={effectivePxPerBeat}
+            totalBeats={totalBeats}
+            scrollRef={melodyScrollRef}
+            onScrollSync={(x) => syncScroll("melody", x)}
+            needleRef={melodyNeedleRef}
+            onZoomOut={() => handleZoom(-1)}
+            onZoomIn={() => handleZoom(1)}
+            focusMelody={focusMelody}
+            onToggleFocusMelody={() =>
+              setFocusMelody((f) => {
+                const next = !f;
+                if (next) setDockPanel("melody", true);
+                return next;
+              })
+            }
+            collapsed={!dockPanels.melody}
+            onToggleCollapse={() => {
+              if (focusMelody) setFocusMelody(false);
+              toggleDockPanel("melody");
+            }}
+            onMoveUp={onMoveUp}
+            onMoveDown={onMoveDown}
+            canMoveUp={canMoveUp}
+            canMoveDown={canMoveDown}
+          />
+        );
+      case "chords":
+        return (
+          <Progression
+            key="chords"
+            pxPerBeat={effectivePxPerBeat}
+            totalBeats={totalBeats}
+            leftGutter={hasAxisLane}
+            scrollRef={chordScrollRef}
+            onScrollSync={(x) => syncScroll("chords", x)}
+            needleRef={chordNeedleRef}
+            onZoomOut={() => handleZoom(-1)}
+            onZoomIn={() => handleZoom(1)}
+            collapsed={!dockPanels.progression}
+            onToggleCollapse={() => toggleDockPanel("progression")}
+            onMoveUp={onMoveUp}
+            onMoveDown={onMoveDown}
+            canMoveUp={canMoveUp}
+            canMoveDown={canMoveDown}
+          />
+        );
+      case "drums":
+        return (
+          <DrumsTrack
+            key="drums"
+            pxPerBeat={effectivePxPerBeat}
+            totalBeats={totalBeats}
+            scrollRef={drumsScrollRef}
+            onScrollSync={(x) => syncScroll("drums", x)}
+            needleRef={drumsNeedleRef}
+            onZoomOut={() => handleZoom(-1)}
+            onZoomIn={() => handleZoom(1)}
+            collapsed={!dockPanels.drums}
+            onToggleCollapse={() => toggleDockPanel("drums")}
+            onMoveUp={onMoveUp}
+            onMoveDown={onMoveDown}
+            canMoveUp={canMoveUp}
+            canMoveDown={canMoveDown}
+          />
+        );
+      case "bassline":
+        return (
+          <BasslineTrack
+            key="bassline"
+            pxPerBeat={effectivePxPerBeat}
+            totalBeats={totalBeats}
+            scrollRef={basslineScrollRef}
+            onScrollSync={(x) => syncScroll("bassline", x)}
+            needleRef={basslineNeedleRef}
+            onZoomOut={() => handleZoom(-1)}
+            onZoomIn={() => handleZoom(1)}
+            collapsed={!dockPanels.bassline}
+            onToggleCollapse={() => toggleDockPanel("bassline")}
+            onMoveUp={onMoveUp}
+            onMoveDown={onMoveDown}
+            canMoveUp={canMoveUp}
+            canMoveDown={canMoveDown}
+          />
+        );
+    }
+  };
+
   return (
     <div
       ref={dockRef}
       className={`dock ${appliedHeight !== null ? "resized" : ""} ${focusMelody ? "focus-melody" : ""} ${isFitted ? "timeline-fit" : ""}`}
       style={appliedHeight !== null ? { height: `${appliedHeight}px` } : undefined}
       role="region"
-      aria-label="Arranjo, melodia e progressão"
+      aria-label="Arranjo, melodia, progressão, bateria e bassline"
     >
       <div
         className="dock-resizer"
@@ -179,49 +565,12 @@ export function Dock() {
         onLostPointerCapture={finishResize}
       />
 
-      {!focusMelody ? (
-        <Arrangement
-          collapsed={!dockPanels.arrangement}
-          onToggleCollapse={() => toggleDockPanel("arrangement")}
-          extra={
-            <div className="dock-controls">
-              <label
-                className="check small"
-                title="Ajusta automaticamente a melodia e os acordes à área visível quando excederem o tamanho do painel, sem rolagem horizontal"
-              >
-                <input
-                  type="checkbox"
-                  checked={timelineFit}
-                  onChange={(e) => setTimelineFit(e.target.checked)}
-                />
-                Ajustar na área visível
-              </label>
-              <button
-                type="button"
-                className={`btn small ${melodyVisible ? "primary" : ""}`}
-                aria-pressed={melodyVisible}
-                onClick={() => {
-                  const next = !melodyVisible;
-                  setMelodyVisible(next);
-                  if (next) setDockPanel("melody", true);
-                  else setFocusMelody(false);
-                }}
-                title="Mostrar ou ocultar a camada de melodia"
-              >
-                🎵 Melodia
-              </button>
-              <button className="btn small dock-toggle" onClick={() => setDock("compact")} title="Compactar: mostra só o acompanhamento, por cima da roda">
-                ▾ Compactar
-              </button>
-            </div>
-          }
-        />
-      ) : (
+      {focusMelody && (
         <div className="dock-focus-bar small">
-          <span className="muted">Arranjo oculto (foco na melodia)</span>
+          <span className="muted">Foco na melodia (demais pistas ocultas)</span>
           <label
             className="check small"
-            title="Ajusta automaticamente a melodia e os acordes à área visível quando excederem o tamanho do painel, sem rolagem horizontal"
+            title="Ajusta automaticamente as pistas à área visível quando excederem o tamanho do painel, sem rolagem horizontal"
           >
             <input
               type="checkbox"
@@ -230,50 +579,22 @@ export function Dock() {
             />
             Ajustar na área visível
           </label>
+          {globalZoomControls}
           <button type="button" className="btn small" onClick={() => setFocusMelody(false)}>
-            ⤡ Mostrar Arranjo
+            ⤡ Mostrar Pistas
           </button>
-          <button className="btn small dock-toggle" onClick={() => setDock("compact")} title="Compactar: mostra só o acompanhamento, por cima da roda">
+          <button
+            type="button"
+            className="btn small dock-toggle"
+            onClick={() => setDock("compact")}
+            title="Compactar: mostra só o acompanhamento, por cima da roda"
+          >
             ▾ Compactar
           </button>
         </div>
       )}
 
-      {melodyVisible && (
-        <MelodyTrack
-          pxPerBeat={effectivePxPerBeat}
-          totalBeats={totalBeats}
-          scrollRef={melodyScrollRef}
-          onScrollSync={(x) => syncScroll("melody", x)}
-          needleRef={melodyNeedleRef}
-          onZoomOut={() => setPxPerBeat((z) => nextZoom(z, -1))}
-          onZoomIn={() => setPxPerBeat((z) => nextZoom(z, 1))}
-          focusMelody={focusMelody}
-          onToggleFocusMelody={() =>
-            setFocusMelody((f) => {
-              const next = !f;
-              if (next) setDockPanel("melody", true);
-              return next;
-            })
-          }
-          collapsed={!dockPanels.melody}
-          onToggleCollapse={() => {
-            if (focusMelody) setFocusMelody(false);
-            toggleDockPanel("melody");
-          }}
-        />
-      )}
-
-      <Progression
-        pxPerBeat={effectivePxPerBeat}
-        totalBeats={totalBeats}
-        leftGutter={melodyVisible && dockPanels.melody}
-        scrollRef={chordScrollRef}
-        onScrollSync={(x) => syncScroll("chords", x)}
-        needleRef={chordNeedleRef}
-        collapsed={!dockPanels.progression}
-        onToggleCollapse={() => toggleDockPanel("progression")}
-      />
+      {trackOrder.map((id) => renderTrack(id))}
     </div>
   );
 }

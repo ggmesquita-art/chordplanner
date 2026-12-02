@@ -1,3 +1,5 @@
+import { basslineEndBeat } from "../../core/bassline";
+import { drumsEndBeat } from "../../core/drums";
 import { MELODY_MAX_MIDI, MELODY_MIN_MIDI, melodyEndBeat } from "../../core/melody";
 import { mod12, type Speller } from "../../core/pitch";
 import { blockChordBeats, type Block } from "../../core/song";
@@ -8,6 +10,8 @@ export const ZOOM_STEPS = [32, 44, 56, 76, 100, 128] as const;
 export const LANE_GUTTER_PX = 52;
 export const MELODY_ROW_H = 20;
 export const MELODY_COMPACT_ROW_H = 12;
+export const DRUM_ROW_H = 22;
+export const BASS_ROW_H = 18;
 
 export const GRID_LABEL: Record<string, string> = {
   "0.25": "¼ tempo",
@@ -43,15 +47,25 @@ export function fitPxPerBeat(
   return Math.max(0.5, Math.floor((available * 1000) / totalBeats) / 1000);
 }
 
-/** Duração total em tempos da janela compartilhada entre Melodia e Acordes. */
+/** Duração total em tempos da janela compartilhada entre Melodia, Acordes, Bateria e Bassline. */
 export function laneTotalBeats(block: Block, meter: Meter, editEnding: boolean): number {
   const bpb = meter[0];
   if (editEnding) {
     const endChords = (block.ending ?? []).reduce((s, c) => s + c.duration, 0);
-    const content = Math.max(endChords, melodyEndBeat(block.melodyEnding));
+    const content = Math.max(
+      endChords,
+      melodyEndBeat(block.melodyEnding),
+      drumsEndBeat(block.drumsEnding),
+      basslineEndBeat(block.basslineEnding),
+    );
     return Math.max(bpb, Math.ceil(Math.max(content, bpb) / bpb) * bpb);
   }
-  const content = Math.max(blockChordBeats(block), melodyEndBeat(block.melody));
+  const content = Math.max(
+    blockChordBeats(block),
+    melodyEndBeat(block.melody),
+    drumsEndBeat(block.drums),
+    basslineEndBeat(block.bassline),
+  );
   return Math.max(4 * bpb, (Math.floor((content + 1e-6) / bpb) + 1) * bpb);
 }
 
