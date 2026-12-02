@@ -30,6 +30,8 @@ graphify-out/
 # App de desktop: instaladores e samples espelhados
 release/
 desktop-samples/
+dist-ai/
+build-ai/
 
 # Node.js portátil do projeto (scripts/env.ps1)
 .tools/

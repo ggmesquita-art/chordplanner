@@ -52,7 +52,7 @@ const AI_DEFAULT_PORT = 8765;
 const AI_MAX_LOGS = 30;
 const AI_POLL_INTERVAL_MS = 400;
 const AI_START_TIMEOUT_MS = 45000;
-const AI_REQUIRED_DEPS = ["fastapi", "uvicorn", "midigpt", "music21", "pydantic"];
+const AI_REQUIRED_DEPS = ["fastapi", "uvicorn", "midigpt", "torch", "huggingface_hub", "safetensors", "music21", "pydantic"];
 
 let aiChild = null;
 let aiStartPromise = null;
@@ -108,7 +108,11 @@ async function aiSkillPath(aiRoot) {
 
 async function findStandaloneBinary(aiRoot) {
   const exeName = process.platform === "win32" ? "chordplanner-ai.exe" : "chordplanner-ai";
-  const candidates = [path.join(aiRoot, exeName), path.join(aiRoot, "bin", exeName)];
+  const candidates = [
+    path.join(aiRoot, exeName),
+    path.join(aiRoot, "chordplanner-ai", exeName),
+    path.join(aiRoot, "bin", exeName),
+  ];
   for (const candidate of candidates) {
     if (await exists(candidate)) return candidate;
   }
@@ -183,10 +187,10 @@ async function findPythonCandidates(aiRoot) {
   };
 
   const venvRoots = [
-    path.join(aiRoot, ".venv_ai"),
     path.join(aiRoot, ".venv"),
-    path.join(root, ".venv_ai"),
     path.join(root, ".venv"),
+    path.join(aiRoot, ".venv_ai"),
+    path.join(root, ".venv_ai"),
   ];
 
   for (const venvDir of venvRoots) {

@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
 # scripts/install-macos.sh
-# Instalador completo do ChordPlanner (Web, Desktop Electron e Modulo IA Python) para macOS.
+# Instalador completo do ChordPlanner (Web, Desktop Electron, Skill music-composition e Modulo IA Python) para macOS.
 #
 # Uso:
 #   chmod +x scripts/install-macos.sh
 #   ./scripts/install-macos.sh
 #   ./scripts/install-macos.sh --skip-ai
-#   ./scripts/install-macos.sh --with-dev-tools --with-samples --with-dist
+#   ./scripts/install-macos.sh --with-dev-tools --with-samples --with-ai-bundle --with-dist
 #   ./scripts/install-macos.sh --model yellow_small
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SKILL_REPO="https://github.com/SJY051/music-composition.git"
 cd "$ROOT"
 
 SKIP_AI=0
 SKIP_BUILD=0
 WITH_SAMPLES=0
+WITH_AI_BUNDLE=0
 WITH_DIST=0
 WITH_DEV_TOOLS=0
 MODEL=""
@@ -28,10 +30,11 @@ ChordPlanner - Instalador Completo (macOS)
 Uso: ./scripts/install-macos.sh [opcoes]
 
 Opcoes:
-  --skip-ai            Pula a instalacao do ambiente Python (.venv_ai / MIDI-GPT)
+  --skip-ai            Pula a instalacao do ambiente Python (.venv / PyTorch / MIDI-GPT)
   --skip-build         Pula npm run build ao final
-  --with-dev-tools     Instala pytest e httpx no .venv_ai
+  --with-dev-tools     Instala pytest e httpx no .venv
   --with-samples       Baixa samples offline para desktop-samples/ (npm run app:samples)
+  --with-ai-bundle     Empacota o servidor IA standalone com PyTorch em dist-ai/ (PyInstaller)
   --with-dist          Gera o instalador macOS .dmg em release/ (npm run app:dist)
   --model <nome>       Baixa checkpoint MIDI-GPT (expressive_medium|prism_medium|yellow_medium|yellow_small)
   -h, --help           Exibe esta ajuda
@@ -43,6 +46,7 @@ while [[ $# -gt 0 ]]; do
     --skip-ai) SKIP_AI=1; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     --with-samples) WITH_SAMPLES=1; shift ;;
+    --with-ai-bundle) WITH_AI_BUNDLE=1; shift ;;
     --with-dist) WITH_DIST=1; shift ;;
     --with-dev-tools) WITH_DEV_TOOLS=1; shift ;;
     --model)
@@ -102,7 +106,7 @@ find_python310() {
 }
 
 # 1. Node.js >= 20
-step "1/5 Verificando Node.js (>= 20)"
+step "1/6 Verificando Node.js (>= 20)"
 if [[ "$(node_major)" -lt 20 ]]; then
   if command -v brew >/dev/null 2>&1; then
     warn "Node.js >= 20 nao encontrado. Instalando via Homebrew (brew install node)..."
@@ -120,7 +124,7 @@ fi
 ok "Node $(node -v) / npm $(npm -v)"
 
 # 2. Dependencias Node & Electron
-step "2/5 Instalando dependencias Node.js e Electron"
+step "2/6 Instalando dependencias Node.js e Electron"
 if [[ -f "$ROOT/package-lock.json" ]]; then
   npm ci
 else
@@ -133,12 +137,35 @@ if [[ ! -d "$ROOT/node_modules/electron/dist/Electron.app" ]]; then
 fi
 ok "Dependencias Node.js e Electron prontas"
 
-# 3. Modulo Python IA (.venv_ai)
+# 3. Skill music-composition (git clone / update)
+step "3/6 Sincronizando skill music-composition ($SKILL_REPO)"
+SKILL_DIR="$ROOT/music-composition"
+if ! command -v git >/dev/null 2>&1; then
+  warn "git nao encontrado no PATH. Clone manualmente $SKILL_REPO em $SKILL_DIR."
+elif [[ -d "$SKILL_DIR/.git" ]]; then
+  echo "  Atualizando music-composition..."
+  if git -C "$SKILL_DIR" pull --ff-only; then
+    ok "music-composition atualizada"
+  else
+    warn "Nao foi possivel atualizar music-composition via pull (mantendo versao local)."
+  fi
+elif [[ -f "$SKILL_DIR/SKILL.md" ]]; then
+  ok "music-composition ja presente em $SKILL_DIR"
+else
+  echo "  Clonando $SKILL_REPO em music-composition/..."
+  git clone --depth 1 "$SKILL_REPO" "$SKILL_DIR"
+  ok "music-composition clonada com sucesso"
+fi
+
+# 4. Modulo Python IA (.venv unificado + PyTorch + midigpt[inference])
+VENV_DIR="$ROOT/.venv"
+VENV_PY="$VENV_DIR/bin/python"
+
 if [[ "$SKIP_AI" -eq 1 ]]; then
-  step "3/5 Modulo Python IA ignorado (--skip-ai)"
+  step "4/6 Modulo Python IA ignorado (--skip-ai)"
   warn "O app continuara funcionando 100% no modo offline via Skill music-composition."
 else
-  step "3/5 Configurando Modulo Python de IA (.venv_ai)"
+  step "4/6 Configurando Modulo Python de IA (.venv unificado + PyTorch + MIDI-GPT)"
   PY_BIN="$(find_python310 || true)"
   if [[ -z "$PY_BIN" ]]; then
     if command -v brew >/dev/null 2>&1; then
@@ -153,13 +180,13 @@ else
     warn "Continuando sem o servidor neural MIDI-GPT (modo Skill offline continuara disponivel)."
   else
     ok "Python encontrado: $PY_BIN ($("$PY_BIN" --version))"
-    VENV_DIR="$ROOT/.venv_ai"
-    VENV_PY="$VENV_DIR/bin/python"
     if [[ ! -x "$VENV_PY" ]]; then
-      echo "  Criando ambiente virtual em .venv_ai..."
+      echo "  Criando ambiente virtual unificado em .venv..."
       "$PY_BIN" -m venv "$VENV_DIR"
+    else
+      ok "Reutilizando ambiente virtual existente em .venv"
     fi
-    echo "  Atualizando pip e instalando music_ai_module/requirements.txt..."
+    echo "  Atualizando pip e instalando music_ai_module/requirements.txt (midigpt[inference], torch, huggingface_hub, safetensors, music21, fastapi, uvicorn)..."
     "$VENV_PY" -m pip install --upgrade pip
     "$VENV_PY" -m pip install -r "$ROOT/music_ai_module/requirements.txt"
 
@@ -168,8 +195,8 @@ else
       "$VENV_PY" -m pip install pytest httpx
     fi
 
-    "$VENV_PY" -c "import midigpt, music21, fastapi, uvicorn, pydantic; print('Imports IA OK')"
-    ok "Ambiente .venv_ai configurado e validado"
+    "$VENV_PY" -c "import torch, midigpt, safetensors, huggingface_hub, music21, fastapi, uvicorn, pydantic; print(f'Imports IA OK | torch={torch.__version__} | mps={torch.backends.mps.is_available()}')"
+    ok "Ambiente .venv configurado e validado com PyTorch + MIDI-GPT"
 
     if [[ -n "$MODEL" ]]; then
       echo "  Baixando checkpoint MIDI-GPT '$MODEL' no cache local do Hugging Face..."
@@ -182,29 +209,38 @@ else
   fi
 fi
 
-# 4. Build Web / Typecheck
+# 5. Build Web / Typecheck
 if [[ "$SKIP_BUILD" -eq 1 ]]; then
-  step "4/5 Build ignorado (--skip-build)"
+  step "5/6 Build ignorado (--skip-build)"
 else
-  step "4/5 Compilando TypeScript e bundle de producao (npm run build)"
+  step "5/6 Compilando TypeScript e bundle de producao (npm run build)"
   npm run build
   ok "Build de producao gerado em dist/"
 fi
 
-# 5. Extras opcionais
-step "5/5 Etapas opcionais de empacotamento"
+# 6. Extras opcionais
+step "6/6 Etapas opcionais de empacotamento"
 if [[ "$WITH_SAMPLES" -eq 1 ]]; then
   echo "  Baixando samples offline em desktop-samples/ (npm run app:samples)..."
   npm run app:samples
   ok "Samples offline espelhados"
+fi
+if [[ "$WITH_AI_BUNDLE" -eq 1 ]]; then
+  if [[ ! -x "$VENV_PY" ]]; then
+    echo "Erro: --with-ai-bundle requer o ambiente .venv configurado." >&2
+    exit 1
+  fi
+  echo "  Empacotando servidor IA standalone com PyTorch em dist-ai/ (scripts/build-ai-server.py)..."
+  "$VENV_PY" "$ROOT/scripts/build-ai-server.py" --install-pyinstaller
+  ok "Servidor IA standalone gerado em dist-ai/"
 fi
 if [[ "$WITH_DIST" -eq 1 ]]; then
   echo "  Gerando instalador macOS .dmg (npm run app:dist)..."
   npm run app:dist
   ok "Instalador gerado em release/"
 fi
-if [[ "$WITH_SAMPLES" -eq 0 && "$WITH_DIST" -eq 0 ]]; then
-  ok "Nenhuma etapa extra solicitada (use --with-samples e/ou --with-dist se desejar empacotar)"
+if [[ "$WITH_SAMPLES" -eq 0 && "$WITH_AI_BUNDLE" -eq 0 && "$WITH_DIST" -eq 0 ]]; then
+  ok "Nenhuma etapa extra solicitada (opcoes: --with-samples, --with-ai-bundle, --with-dist)"
 fi
 
 cat <<'EOF'
@@ -214,6 +250,7 @@ Comandos uteis:
   npm run dev         # App Web em http://localhost:5173
   npm run app         # App Desktop Electron
   npm run ai:server   # Servidor IA local (ou deixe o app Electron iniciar automaticamente)
+  npm run ai:build    # Empacota servidor IA standalone com PyTorch em dist-ai/
   npm test            # Testes Frontend (Vitest)
-  ./.venv_ai/bin/python -m pytest music_ai_module/tests/ -v   # Testes IA Python
+  ./.venv/bin/python -m pytest music_ai_module/tests/ -v   # Testes IA Python
 EOF

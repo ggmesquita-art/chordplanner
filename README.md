@@ -37,24 +37,24 @@ Design original em [`DESIGN.md`](DESIGN.md) · Histórico de etapas em [`ROADMAP
 
 ### Instalação Automática (Recomendado para Desenvolvimento / Completo)
 
-Os scripts em `scripts/` configuram automaticamente **Node.js 20+**, **dependências npm + Electron**, **ambiente Python `.venv_ai` com `music_ai_module`** e **build de produção**:
+Os scripts em `scripts/` configuram automaticamente **Node.js 20+**, **dependências npm + Electron**, clonam/atualizam a skill **[`music-composition`](https://github.com/SJY051/music-composition)**, criam o ambiente Python unificado **`.venv`** (com `midigpt[inference]`, **PyTorch**, `huggingface_hub`, `safetensors`, `music21`, `fastapi` e `uvicorn`), rodam o **build de produção** e opcionalmente empacotam o **servidor IA standalone (`dist-ai/`)**:
 
 - **Windows (PowerShell):**
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
-  # Opções úteis: -SkipAI  -SkipBuild  -WithDevTools  -WithSamples  -WithDist  -Model yellow_small
+  # Opções úteis: -Cuda  -SkipAI  -SkipBuild  -WithDevTools  -WithSamples  -WithAIBundle  -WithDist  -Model yellow_small
   ```
 - **macOS (Apple Silicon / Intel):**
   ```bash
   chmod +x scripts/install-macos.sh
   ./scripts/install-macos.sh
-  # Opções úteis: --skip-ai  --skip-build  --with-dev-tools  --with-samples  --with-dist  --model yellow_small
+  # Opções úteis: --skip-ai  --skip-build  --with-dev-tools  --with-samples  --with-ai-bundle  --with-dist  --model yellow_small
   ```
 - **Linux (Ubuntu/Debian/Fedora/Arch):**
   ```bash
   chmod +x scripts/install-linux.sh
   ./scripts/install-linux.sh
-  # Opções úteis: --skip-ai  --skip-build  --with-dev-tools  --with-samples  --model yellow_small
+  # Opções úteis: --cuda  --skip-ai  --skip-build  --with-dev-tools  --with-samples  --with-ai-bundle  --model yellow_small
   ```
 
 ---
@@ -81,10 +81,10 @@ python -m pip install -r music_ai_module/requirements.txt
 
 ```bash
 # macOS / Linux
-python3 -m pip install midigpt==0.4.2 music21 pydantic symusic fastapi uvicorn
+python3 -m pip install "midigpt[inference]==0.4.2" torch music21 pydantic symusic fastapi uvicorn
 ```
 
-Depois, abra o ChordPlanner, clique em **✨ IA Musical** e em **Iniciar servidor** (o Electron detecta automaticamente `.venv_ai`, `.venv` ou o Python do sistema). Se nenhum checkpoint do `Metacreation/MIDI-GPT` estiver no cache local (`~/.cache/huggingface/hub/`), o próprio painel oferece o botão para baixar (`expressive_medium`, `prism_medium`, `yellow_medium` ou `yellow_small`).
+Depois, abra o ChordPlanner, clique em **✨ IA Musical** e em **Iniciar servidor** (o Electron detecta automaticamente `.venv` ou o Python do sistema). Se nenhum checkpoint do `Metacreation/MIDI-GPT` estiver no cache local (`~/.cache/huggingface/hub/`), o próprio painel oferece o botão para baixar (`expressive_medium`, `prism_medium`, `yellow_medium` ou `yellow_small`).
 
 ---
 
@@ -112,22 +112,30 @@ npm run preview # Pré-visualização do build de produção
 
 ### 3. Módulo Python de IA Musical (`music_ai_module`) — Desenvolvimento
 
-Recomenda-se criar o ambiente virtual `.venv_ai` na raiz do projeto (detectado automaticamente pelo `electron/main.js`):
+Clone a skill `music-composition` na raiz e crie o ambiente virtual unificado **`.venv`** (detectado automaticamente pelo `electron/main.js`):
 
 #### Windows (PowerShell)
 ```powershell
-python -m venv .venv_ai
-.\.venv_ai\Scripts\Activate.ps1
+git clone --depth 1 https://github.com/SJY051/music-composition.git music-composition
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 pip install -r music_ai_module\requirements.txt
 pip install pytest httpx   # para rodar os testes automatizados
 ```
 
 #### macOS / Linux
 ```bash
-python3 -m venv .venv_ai
-source .venv_ai/bin/activate
+git clone --depth 1 https://github.com/SJY051/music-composition.git music-composition
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r music_ai_module/requirements.txt
 pip install pytest httpx
+```
+
+#### Empacotar Servidor IA Standalone (PyTorch + MIDI-GPT embutidos em `dist-ai/`)
+```bash
+# Opcional: gera dist-ai/chordplanner-ai(.exe) via PyInstaller para distribuir sem exigir Python do usuário
+npm run ai:build -- --install-pyinstaller
 ```
 
 #### Executando e testando o servidor IA

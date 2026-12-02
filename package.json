@@ -13,7 +13,8 @@
     "app:samples": "vite build && electron . --mirror-samples",
     "app:dist": "vite build && electron-builder --mac --publish never",
     "app:dist:win": "vite build && electron-builder --win --publish never",
-    "ai:server": "python -m music_ai_module.server"
+    "ai:server": "python -m music_ai_module.server",
+    "ai:build": "python scripts/build-ai-server.py"
   },
   "dependencies": {
     "@tonejs/midi": "^2.0.28",
@@ -77,7 +78,7 @@
         ]
       },
       {
-        "from": ".agents/skills/music-composition",
+        "from": "music-composition",
         "to": "ai-server/music-composition",
         "filter": [
           "**/*",

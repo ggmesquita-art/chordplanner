@@ -1,23 +1,27 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Instalador completo do ChordPlanner (Web, Desktop Electron e Modulo IA Python) para Windows.
+  Instalador completo do ChordPlanner (Web, Desktop Electron, Skill music-composition e Modulo IA Python) para Windows.
 
 .DESCRIPTION
   Configura Node.js (usando scripts/env.ps1 portatil se ausente), instala dependencias npm + Electron,
-  cria o ambiente virtual Python .venv_ai com music_ai_module (MIDI-GPT + FastAPI + music21) e gera o build.
+  clona/atualiza a skill music-composition (https://github.com/SJY051/music-composition.git),
+  cria o ambiente virtual Python unificado .venv com midigpt[inference] + PyTorch + FastAPI + music21,
+  gera o build e opcionalmente empacota o servidor IA standalone (dist-ai/) e o instalador Windows.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
+  powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -Cuda -Model yellow_small
+  powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -WithAIBundle -WithDist
   powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -SkipAI
-  powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -WithDevTools -WithDist
-  powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -Model yellow_small
 #>
 [CmdletBinding()]
 param(
     [switch]$SkipAI,
     [switch]$SkipBuild,
+    [switch]$Cuda,
     [switch]$WithSamples,
+    [switch]$WithAIBundle,
     [switch]$WithDist,
     [switch]$WithDevTools,
     [ValidateSet('', 'expressive_medium', 'prism_medium', 'yellow_medium', 'yellow_small')]
@@ -28,6 +32,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $Root = Split-Path -Parent $PSScriptRoot
+$SkillRepo = 'https://github.com/SJY051/music-composition.git'
 Set-Location $Root
 
 function Write-Step([string]$Message) {
@@ -104,7 +109,7 @@ Write-Host "ChordPlanner - Instalador Completo (Windows)" -ForegroundColor Magen
 Write-Host "Diretorio do projeto: $Root"
 
 # 1. Node.js >= 20
-Write-Step "1/5 Verificando Node.js (>= 20)"
+Write-Step "1/6 Verificando Node.js (>= 20)"
 $nodeMajor = Get-NodeMajorVersion
 if ($nodeMajor -lt 20) {
     $envScript = Join-Path $PSScriptRoot 'env.ps1'
@@ -120,7 +125,7 @@ if ($nodeMajor -lt 20) {
 Write-Ok "Node $(& node -v) / npm $(& npm -v)"
 
 # 2. Dependencias Node & Electron
-Write-Step "2/5 Instalando dependencias Node.js e Electron"
+Write-Step "2/6 Instalando dependencias Node.js e Electron"
 if (Test-Path (Join-Path $Root 'package-lock.json')) {
     & npm ci
 } else {
@@ -136,12 +141,38 @@ if (-not (Test-Path $electronBin)) {
 }
 Write-Ok "Dependencias Node.js e Electron prontas"
 
-# 3. Modulo Python IA (.venv_ai)
+# 3. Skill music-composition (git clone / update)
+Write-Step "3/6 Sincronizando skill music-composition ($SkillRepo)"
+$skillDir = Join-Path $Root 'music-composition'
+$gitCmd = Get-Command git -ErrorAction SilentlyContinue
+if (-not $gitCmd) {
+    Write-Warn "git nao encontrado no PATH. Clone manualmente $SkillRepo em $skillDir."
+} elseif (Test-Path (Join-Path $skillDir '.git')) {
+    Write-Host "  Atualizando music-composition..."
+    & git -C $skillDir pull --ff-only
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warn "Nao foi possivel atualizar music-composition via pull (mantendo versao local)."
+    } else {
+        Write-Ok "music-composition atualizada"
+    }
+} elseif (Test-Path (Join-Path $skillDir 'SKILL.md')) {
+    Write-Ok "music-composition ja presente em $skillDir"
+} else {
+    Write-Host "  Clonando $SkillRepo em music-composition\..."
+    & git clone --depth 1 $SkillRepo $skillDir
+    if ($LASTEXITCODE -ne 0) { throw "Falha ao clonar $SkillRepo." }
+    Write-Ok "music-composition clonada com sucesso"
+}
+
+# 4. Modulo Python IA (.venv unificado + PyTorch + midigpt[inference])
+$venvDir = Join-Path $Root '.venv'
+$venvPy  = Join-Path $venvDir 'Scripts\python.exe'
+
 if ($SkipAI) {
-    Write-Step "3/5 Modulo Python IA ignorado (-SkipAI)"
+    Write-Step "4/6 Modulo Python IA ignorado (-SkipAI)"
     Write-Warn "O app continuara funcionando 100% no modo offline via Skill music-composition."
 } else {
-    Write-Step "3/5 Configurando Modulo Python de IA (.venv_ai)"
+    Write-Step "4/6 Configurando Modulo Python de IA (.venv unificado + PyTorch + MIDI-GPT)"
     $pyInfo = Find-Python310Plus
     if (-not $pyInfo) {
         Write-Warn "Python 3.10+ nao encontrado (stubs da Microsoft Store sao ignorados)."
@@ -150,16 +181,29 @@ if ($SkipAI) {
         Write-Warn "Continuando sem o servidor neural MIDI-GPT (modo Skill offline continuara disponivel)."
     } else {
         Write-Ok "Python $($pyInfo.Version) encontrado em $($pyInfo.Exe)"
-        $venvDir = Join-Path $Root '.venv_ai'
-        $venvPy  = Join-Path $venvDir 'Scripts\python.exe'
         if (-not (Test-Path $venvPy)) {
-            Write-Host "  Criando ambiente virtual em .venv_ai..."
+            Write-Host "  Criando ambiente virtual unificado em .venv..."
             & $pyInfo.Exe -m venv $venvDir
-            if ($LASTEXITCODE -ne 0) { throw "Falha ao criar .venv_ai." }
+            if ($LASTEXITCODE -ne 0) { throw "Falha ao criar .venv." }
+        } else {
+            Write-Ok "Reutilizando ambiente virtual existente em .venv"
         }
-        Write-Host "  Atualizando pip e instalando music_ai_module\requirements.txt..."
+
+        Write-Host "  Atualizando pip..."
         & $venvPy -m pip install --upgrade pip
         if ($LASTEXITCODE -ne 0) { throw "Falha ao atualizar pip." }
+
+        if ($Cuda) {
+            Write-Host "  Instalando PyTorch com suporte CUDA (cu124)..."
+            & $venvPy -m pip install torch --index-url https://download.pytorch.org/whl/cu124
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warn "Falha ao instalar wheel CUDA cu124; prosseguindo com PyTorch padrao via requirements.txt."
+            }
+        } elseif (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+            Write-Warn "GPU NVIDIA detectada. Use -Cuda se quiser PyTorch acelerado por CUDA (por padrao usa PyTorch do PyPI)."
+        }
+
+        Write-Host "  Instalando music_ai_module\requirements.txt (midigpt[inference], torch, huggingface_hub, safetensors, music21, fastapi, uvicorn)..."
         & $venvPy -m pip install -r (Join-Path $Root 'music_ai_module\requirements.txt')
         if ($LASTEXITCODE -ne 0) { throw "Falha ao instalar music_ai_module\requirements.txt." }
 
@@ -169,9 +213,9 @@ if ($SkipAI) {
             if ($LASTEXITCODE -ne 0) { throw "Falha ao instalar pytest/httpx." }
         }
 
-        & $venvPy -c "import midigpt, music21, fastapi, uvicorn, pydantic; print('Imports IA OK')"
+        & $venvPy -c "import torch, midigpt, safetensors, huggingface_hub, music21, fastapi, uvicorn, pydantic; print(f'Imports IA OK | torch={torch.__version__} | cuda={torch.cuda.is_available()}')"
         if ($LASTEXITCODE -ne 0) { throw "Validacao de imports do modulo IA falhou." }
-        Write-Ok "Ambiente .venv_ai configurado e validado"
+        Write-Ok "Ambiente .venv configurado e validado com PyTorch + MIDI-GPT"
 
         if ($Model) {
             Write-Host "  Baixando checkpoint MIDI-GPT '$Model' no cache local do Hugging Face..."
@@ -185,23 +229,32 @@ if ($SkipAI) {
     }
 }
 
-# 4. Build Web / Typecheck
+# 5. Build Web / Typecheck
 if ($SkipBuild) {
-    Write-Step "4/5 Build ignorado (-SkipBuild)"
+    Write-Step "5/6 Build ignorado (-SkipBuild)"
 } else {
-    Write-Step "4/5 Compilando TypeScript e bundle de producao (npm run build)"
+    Write-Step "5/6 Compilando TypeScript e bundle de producao (npm run build)"
     & npm run build
     if ($LASTEXITCODE -ne 0) { throw "Falha em npm run build." }
     Write-Ok "Build de producao gerado em dist\"
 }
 
-# 5. Extras opcionais (Samples offline & Instalador NSIS)
-Write-Step "5/5 Etapas opcionais de empacotamento"
+# 6. Extras opcionais (Samples offline, Binario IA Standalone dist-ai/ & Instalador NSIS)
+Write-Step "6/6 Etapas opcionais de empacotamento"
 if ($WithSamples) {
     Write-Host "  Baixando samples offline em desktop-samples\ (npm run app:samples)..."
     & npm run app:samples
     if ($LASTEXITCODE -ne 0) { throw "Falha em npm run app:samples." }
     Write-Ok "Samples offline espelhados"
+}
+if ($WithAIBundle) {
+    if (-not (Test-Path $venvPy)) {
+        throw "Nao e possivel rodar -WithAIBundle sem o ambiente .venv configurado."
+    }
+    Write-Host "  Empacotando servidor IA standalone com PyTorch em dist-ai\ (scripts\build-ai-server.py)..."
+    & $venvPy (Join-Path $Root 'scripts\build-ai-server.py') --install-pyinstaller
+    if ($LASTEXITCODE -ne 0) { throw "Falha ao empacotar o servidor IA standalone." }
+    Write-Ok "Servidor IA standalone gerado em dist-ai\"
 }
 if ($WithDist) {
     Write-Host "  Gerando instalador Windows NSIS (npm run app:dist:win)..."
@@ -209,8 +262,8 @@ if ($WithDist) {
     if ($LASTEXITCODE -ne 0) { throw "Falha em npm run app:dist:win." }
     Write-Ok "Instalador gerado em release\"
 }
-if (-not $WithSamples -and -not $WithDist) {
-    Write-Ok "Nenhuma etapa extra solicitada (use -WithSamples e/ou -WithDist se desejar empacotar)"
+if (-not $WithSamples -and -not $WithAIBundle -and -not $WithDist) {
+    Write-Ok "Nenhuma etapa extra solicitada (opcoes: -WithSamples, -WithAIBundle, -WithDist)"
 }
 
 Write-Host ""
@@ -219,7 +272,8 @@ Write-Host "Comandos uteis:" -ForegroundColor White
 Write-Host "  npm run dev         # App Web em http://localhost:5173"
 Write-Host "  npm run app         # App Desktop Electron"
 Write-Host "  npm run ai:server   # Servidor IA local (ou deixe o app Electron iniciar automaticamente)"
+Write-Host "  npm run ai:build    # Empacota servidor IA standalone com PyTorch em dist-ai\"
 Write-Host "  npm test            # Testes Frontend (Vitest)"
-if (Test-Path (Join-Path $Root '.venv_ai\Scripts\python.exe')) {
-    Write-Host "  .\.venv_ai\Scripts\python.exe -m pytest music_ai_module\tests\ -v   # Testes IA Python"
+if (Test-Path $venvPy) {
+    Write-Host "  .\.venv\Scripts\python.exe -m pytest music_ai_module\tests\ -v   # Testes IA Python"
 }

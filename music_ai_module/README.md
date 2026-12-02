@@ -89,21 +89,26 @@ The module operates as a closed-loop neuro-symbolic pipeline with post-generatio
 - Optional: **NVIDIA GPU + PyTorch with CUDA** for fast inference (`expressive_medium` / `prism_medium`). On CPU-only machines, `yellow_small` is the fastest checkpoint.
 
 ### Python Dependencies (`requirements.txt`)
-- `midigpt==0.4.2`
+- `midigpt[inference]==0.4.2`
+- `torch>=2.0.0`
+- `huggingface_hub>=0.22.0`
+- `safetensors>=0.4.0`
+- `tqdm>=4.65.0`
 - `music21>=9.0.0`
 - `pydantic>=2.0.0`
 - `symusic>=0.4.0`
 - `fastapi>=0.100.0`
 - `uvicorn>=0.20.0`
 
-### Recommended Setup (Isolated Virtual Environment `.venv_ai`)
+### Recommended Setup (Unified Virtual Environment `.venv` + `music-composition` Skill)
 
-ChordPlanner's Electron app automatically detects `.venv_ai` or `.venv` in the project root (or inside `resources/ai-server/`).
+ChordPlanner's Electron app automatically detects `.venv` in the project root (or inside `resources/ai-server/`).
 
 #### Windows (PowerShell)
 ```powershell
-python -m venv .venv_ai
-.\.venv_ai\Scripts\Activate.ps1
+git clone --depth 1 https://github.com/SJY051/music-composition.git music-composition
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install -r music_ai_module\requirements.txt
 # Optional (for running automated tests):
@@ -112,12 +117,23 @@ pip install pytest httpx
 
 #### macOS / Linux
 ```bash
-python3 -m venv .venv_ai
-source .venv_ai/bin/activate
+git clone --depth 1 https://github.com/SJY051/music-composition.git music-composition
+python3 -m venv .venv
+source .venv/bin/activate
 python -m pip install --upgrade pip
 pip install -r music_ai_module/requirements.txt
 # Optional (for running automated tests):
 pip install pytest httpx
+```
+
+### Building a Standalone Server Binary (`dist-ai/`)
+
+To bundle Python, PyTorch, `midigpt`, and the FastAPI server into `dist-ai/chordplanner-ai(.exe)` for Electron distribution (without requiring Python on the end-user's machine):
+
+```bash
+python scripts/build-ai-server.py --install-pyinstaller
+# or via npm:
+npm run ai:build -- --install-pyinstaller
 ```
 
 ### Model Checkpoints (`Metacreation/MIDI-GPT`)
